@@ -1,29 +1,42 @@
 """
-worker.py — Vast.ai Serverless PyWorker
+main.py — Vast.ai Serverless PyWorker (`vastai` package, 1.12)
 
 Architecture
 ────────────
-  Vast router  ──►  PyWorker (this file, port 8000)  ──►  FastAPI (server.py, port 8080)
+  client ──► Vast router (run.vast.ai/route/) ──► PyWorker (this file, $WORKER_PORT)
+                                                  ──► FastAPI (serving/app.py, port 8080)
+
+What the PyWorker can and cannot carry (checked against docs.vast.ai and the source of
+vastai 1.12.0, 2026-11-29)
+──────────────────────────────────────────────────────────────────────────────────────
+  • Every route of the worker is POST and takes JSON only:
+        {"auth_data": <the whole answer of /route/>, "payload": {...}}
+    The payload is POSTed as JSON to the same route of the model server. A multipart upload
+    cannot pass, and neither can a GET. The only client route is therefore /classify-json:
+        payload = {"audio_b64": "<base64 audio file>", "filename": "<label>"}
+    (Earlier versions of this file also declared /classify (multipart) and /health (GET);
+    neither could ever have worked through the worker and both are gone. The model server
+    still has them for direct deployments.)
+  • Exactly one handler must carry a BenchmarkConfig.
+  • Readiness: the worker tails `model_log_file` and waits for an `on_load` line (substring
+    match), runs the benchmark, then polls `model_healthcheck_url` (GET, a path on the model
+    server) until it answers 200. start.sh therefore sends ALL output of the model server
+    into that file, truncated at every start.
+  • Environment the worker needs: WORKER_PORT (start.sh: 3000; the template must publish it,
+    `-p 3000:3000`), and from Vast: CONTAINER_ID, PUBLIC_IPADDR, VAST_TCP_PORT_<WORKER_PORT>,
+    REPORT_ADDR, MASTER_TOKEN. Requests are refused while MASTER_TOKEN is empty unless
+    UNSECURED=true. With USE_SSL=true the certificate is read from /etc/instance.crt.
+  • Not verified on a live endpoint: this file has only been checked against the package and
+    the documentation, not deployed.
 
 Benchmark design
 ────────────────
-  BenchmarkConfig.generator must return a plain JSON-serialisable dict.
-  /classify requires multipart upload, which the benchmark machinery cannot
-  produce.  Solution: server.py exposes /classify-json that accepts
-  {"audio_b64": "<base64 WAV>", "filename": "<label>"}.
-
-  benchmark_samples.py (auto-generated) embeds three representative WAV files:
+  benchmark_samples.py (written by make_benchmark_samples.py) embeds three WAV files:
     • short_tone   4 s  clean 440 Hz sine
     • multi_tone   8 s  overlapping harmonics with FM modulation
     • noise_burst  4 s  band-limited noise 200–4000 Hz
-
-  The benchmark generator picks one sample at random per call, so the
-  PyWorker benchmarks with varied inputs that represent the real workload
-  distribution.
-
-  Workload is measured in seconds of audio so the autoscaler's throughput
-  estimate (workload / second) maps to a tangible unit: "audio-seconds per
-  wall-second".
+  The generator picks one at random per call. Workload is measured in seconds of audio, so
+  the autoscaler's throughput reads "audio-seconds per wall-second".
 """
 
 import os
@@ -155,14 +168,15 @@ worker_config = WorkerConfig(
     model_server_url=MODEL_SERVER_URL,
     model_server_port=MODEL_SERVER_PORT,
     model_log_file=MODEL_LOG_FILE,
+    # GET on the model server; a path, because the worker's session is rooted at its URL
+    model_healthcheck_url='/health',
     handlers=[
         # ── /classify-json ────────────────────────────────────────────────
-        # JSON variant — used by benchmarks and any caller that prefers
-        # not to send multipart.  FIFO-queued (same TFLite singleton as
-        # /classify).  This is the BENCHMARK HANDLER.
+        # The only route: clients and the benchmark both use it. FIFO-queued,
+        # because the model server classifies one recording at a time.
         HandlerConfig(
             route='/classify-json',
-            allow_parallel_requests=False,  # TFLite interpreter is not reentrant
+            allow_parallel_requests=False,
             max_queue_time=120.0,
             workload_calculator=classify_workload_calculator,
             response_generator=json_passthrough,
@@ -171,42 +185,22 @@ worker_config = WorkerConfig(
                 # the actual workload the model will run in production.
                 generator=classify_benchmark_generator,
                 runs=6,  # 2 runs × 3 samples → covers all sample types
-                concurrency=1,  # must be 1: TFLite runs serially
+                concurrency=1,  # the handler is not parallel
             ),
-        ),
-        # ── /classify ────────────────────────────────────────────────────
-        # Production multipart-upload path.  Shares the same TFLite
-        # singleton with /classify-json, so FIFO queueing is essential.
-        # workload_calculator cannot inspect multipart body easily, so we
-        # use a constant representing one "typical" 4-second clip.
-        HandlerConfig(
-            route='/classify',
-            allow_parallel_requests=False,
-            max_queue_time=120.0,
-            workload_calculator=lambda _: 4.0,  # one clip ≈ 4 s of audio
-            response_generator=json_passthrough,
-            # No benchmark_config: multipart payloads can't be generated
-            # by BenchmarkConfig.generator.
-        ),
-        # ── /health ──────────────────────────────────────────────────────
-        # Liveness probe only; not used for benchmarking.
-        HandlerConfig(
-            route='/health',
-            allow_parallel_requests=True,
-            max_queue_time=5.0,
-            workload_calculator=lambda _: 0.0,
-            response_generator=json_passthrough,
         ),
     ],
     log_action_config=LogActionConfig(
         on_load=[
-            # Emitted by server.py's @app.on_event("startup") callback.
-            # PyWorker transitions to "ready" and starts benchmarks on first match.
-            'Application startup complete.',
+            # Printed by uvicorn once the model is loaded AND the port is bound. The earlier
+            # 'Application startup complete.' appears twice in the log (the app's own line and
+            # uvicorn's), which started the benchmark twice, and it appears before the port is
+            # bound, so a server that then failed to bind was still taken as loaded.
+            'Uvicorn running on',
         ],
         on_error=[
             'Traceback (most recent call last):',
             'ERROR:    Application startup failed.',
+            'error while attempting to bind on address',
             'RuntimeError:',
         ],
         on_info=[
