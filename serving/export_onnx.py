@@ -8,6 +8,9 @@ Two more outputs are appended when they apply; graphs without them are unchanged
   with `element_frames=True` (tags in the order of `losses.element_ctc.FRAME_TAGS`, 40 ms frames);
 - `map` (B, 2): the place of the window on the fixed map (`losses/fixed_prototypes.py`), with
   `--fixed-map`. Only meaningful for models trained with `prototype_loss_weight > 0`.
+The graph's metadata names what the service cannot know otherwise: `labels`, `outputs`, `models`
+(how many were averaged; the embedding of more than one is not a usable embedding), and for
+`elements` the `tags` in their order and `frame_seconds`.
 - peak normalisation is inside the graph (the service sends raw decoded audio);
 - every STFT runs as conv1d, so only standard ops are used.
 Parity is checked twice: the export graph against the training-path model (FFT STFT), and ONNX Runtime against
@@ -24,7 +27,8 @@ import sys
 import numpy as np
 import torch
 import torch.nn as nn
-from config import CLASSES
+from config import CLASSES, WIN_S
+from losses.element_ctc import FRAME_TAGS
 from losses.fixed_prototypes import MAP_ANCHORS, fixed_prototypes
 from training.checkpoint import load_model, run_checkpoints, export_mode
 
@@ -104,7 +108,22 @@ def main():
         opset_version=17,
         dynamo=False,
     )
+    import onnx
     import onnxruntime as ort
+
+    metadata = {
+        'labels': ','.join(CLASSES),
+        'outputs': ','.join(dep.output_names),
+        'models': str(len(models)),
+    }
+    if dep.has_elements:
+        frames = ref[dep.output_names.index('elements')].shape[-1]
+        metadata.update(tags=','.join(FRAME_TAGS), frame_seconds=repr(WIN_S / frames))
+    graph = onnx.load(out_path)
+    for key, value in metadata.items():
+        entry = graph.metadata_props.add()
+        entry.key, entry.value = key, value
+    onnx.save(graph, out_path)
 
     sess = ort.InferenceSession(out_path, providers=['CPUExecutionProvider'])
     x5 = (

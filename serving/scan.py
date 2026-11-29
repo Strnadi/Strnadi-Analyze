@@ -33,7 +33,9 @@ def centred_weight(attention_peak):
     return np.minimum(rising, falling)
 
 
-def detect_songs(starts, probabilities, attention_peak, hop_seconds, none_index, min_votes=None):
+def detect_songs(
+    starts, probabilities, attention_peak, hop_seconds, none_index, min_votes=None, extra=None
+):
     """Find the songs in a scanned recording.
 
     Args:
@@ -44,11 +46,13 @@ def detect_songs(starts, probabilities, attention_peak, hop_seconds, none_index,
         none_index: index of the "no song" class.
         min_votes: total vote weight a peak needs; default 0.6 / hop_seconds (three full-weight
             windows at a 0.2 s hop).
+        extra: (W, D) further outputs of every window (its embedding, ...), or None.
 
     Returns:
         list of (ending time in seconds, class index, class probabilities) per detected song.
         The class is the most likely one other than "no song"; the probabilities are the weighted
-        mean over the song's windows and still include "no song".
+        mean over the song's windows and still include "no song". With `extra`, every tuple has a
+        fourth item: the mean of `extra` over the same windows with the same weights.
     """
     if min_votes is None:
         min_votes = 0.6 / hop_seconds
@@ -69,6 +73,12 @@ def detect_songs(starts, probabilities, attention_peak, hop_seconds, none_index,
         [np.convolve(column, kernel, mode='same') for column in class_votes.T], axis=1
     )
 
+    if extra is not None:
+        extra_votes = np.zeros((n_bins, extra.shape[1]))
+        np.add.at(extra_votes, bins, extra * weights[:, None])
+        smoothed_extra = np.stack(
+            [np.convolve(column, kernel, mode='same') for column in extra_votes.T], axis=1
+        )
     detections = []
     reach = int(round(1.0 / hop_seconds))  # a peak must be the highest point within +-1 s
     for index in np.flatnonzero(smoothed >= min_votes):
@@ -81,5 +91,8 @@ def detect_songs(starts, probabilities, attention_peak, hop_seconds, none_index,
         mean_probabilities = smoothed_classes[index] / smoothed_classes[index].sum()
         song_classes = mean_probabilities.copy()
         song_classes[none_index] = 0
-        detections.append((time, int(song_classes.argmax()), mean_probabilities))
+        detection = (time, int(song_classes.argmax()), mean_probabilities)
+        if extra is not None:
+            detection += (smoothed_extra[index] / smoothed[index],)
+        detections.append(detection)
     return detections

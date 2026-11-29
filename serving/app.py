@@ -1,17 +1,22 @@
-"""Classification service. Same `/classify` JSON contract as the previous TFLite runner:
+"""Classification service.
 
-    {"representantId": int,                       # index into segments, -1 if none (deprecated, kept)
-     "segments": [{"interval": [start_s, end_s], "label": str, "isRepresentant": bool,
-                   "fullPredictions": {label: probability}}]}
-
-POST /classify        multipart upload (production)
-POST /classify-json   {"audio_b64": "<base64 audio file>", "filename": "..."} (Vast.ai benchmark path)
+POST /classify        multipart upload (`file`); options as query parameters
+POST /classify-json   {"audio_b64": "<base64 audio file>", "filename": "...", options}
+                      (the only form the Vast.ai worker can carry)
 GET  /health
 
-Fixed relative to the old runner: `fullPredictions` was always `{}` (a `zip` iterator had already been consumed
-by `max`), a recording with no detections raised IndexError, and intervals were arbitrary 4 s windows rather than
-songs. Environment: MODEL_PATH, MODEL_LABELS, MIN_CONFIDENCE_PERCENT, MIN_REPRESENTANT_CONFIDENCE_PERCENT,
-THREADS, MODEL_LOG_FILE (optional second log target, tailed by the Vast.ai worker).
+Options: `tags` (default false) adds the continuous tag track of the whole recording, one row of
+probabilities per 40 ms; `embeddings` (default true) keeps each song's embedding in the answer.
+
+The response is described in `serving.pipeline.SongClassifier.response`. Every key of the earlier
+contract (the TFLite runner's `representantId`, `segments[].interval / label / isRepresentant /
+fullPredictions`) is still there; with a model that tags elements each song also carries its
+elements with start and end, its measured interval, the class its elements spell, and its
+embedding.
+
+Environment: MODEL_PATH, MODEL_LABELS, MIN_CONFIDENCE_PERCENT, MIN_REPRESENTANT_CONFIDENCE_PERCENT,
+MIN_ELEMENT_CONFIDENCE_PERCENT, DETECTOR_PATH (optional ONNX graph of a small song detector: the
+classifier then only sees the windows it flags), DETECTOR_THRESHOLD_PERCENT, THREADS, MODEL_LOG_FILE (optional second log target, tailed by the Vast.ai worker).
 """
 
 import base64
@@ -51,6 +56,9 @@ def classifier():
             threads=int(os.environ.get('THREADS', 4)),
             min_confidence=float(os.environ.get('MIN_CONFIDENCE_PERCENT', 60)) / 100,
             min_representant=float(os.environ.get('MIN_REPRESENTANT_CONFIDENCE_PERCENT', 65)) / 100,
+            min_element_confidence=float(os.environ.get('MIN_ELEMENT_CONFIDENCE_PERCENT', 0)) / 100,
+            detector_path=os.environ.get('DETECTOR_PATH') or None,
+            detector_threshold=float(os.environ.get('DETECTOR_THRESHOLD_PERCENT', 50)) / 100,
         )
     return _classifier
 
@@ -61,25 +69,27 @@ async def startup():
     log.info('Application startup complete.')
 
 
-def run(data: bytes):
+def run(data: bytes, tags: bool = False, embeddings: bool = True):
     try:
         y, _ = librosa.load(io.BytesIO(data), sr=SR, mono=True)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f'could not decode audio: {e}')
     t = time.time()
-    out = classifier().classify(y)
+    out = classifier().classify(y, tags=tags, embeddings=embeddings)
     log.info(f'{len(y) / SR:.1f} s audio, {len(out["segments"])} segments, {time.time() - t:.2f} s')
     return JSONResponse(out)
 
 
 @app.post('/classify')
-async def classify(file: UploadFile):
-    return run(await file.read())
+async def classify(file: UploadFile, tags: bool = False, embeddings: bool = True):
+    return run(await file.read(), tags, embeddings)
 
 
 class JsonAudio(BaseModel):
     audio_b64: str
     filename: str | None = None
+    tags: bool = False
+    embeddings: bool = True
 
 
 @app.post('/classify-json')
@@ -88,7 +98,7 @@ async def classify_json(body: JsonAudio):
         data = base64.b64decode(body.audio_b64)
     except Exception:
         raise HTTPException(status_code=400, detail='audio_b64 is not valid base64')
-    return run(data)
+    return run(data, body.tags, body.embeddings)
 
 
 @app.get('/health')
