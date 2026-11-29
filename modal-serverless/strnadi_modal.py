@@ -181,12 +181,16 @@ def train_all(experiment: str, seeds: list[int], folds: list[int]):
     if failed:
         raise RuntimeError(f'folds that failed (experiment, fold, seed): {failed}')
     for seed in seeds:
-        # every fold has its predictions now: the script skips the training and writes the
-        # summary (results/cv_<run>.json) and the plots of the whole run
+        # the requested folds have their predictions now: the script skips their training and
+        # writes the summary (results/cv_<run>.json) and the plots. STRNADI_FOLDS keeps it to those
+        # folds; without it the script would start training the missing ones here, on the CPU.
         volume.reload()
         python_module(
             f'experiments.{experiment}',
-            environment={'STRNADI_SEED': str(seed)},
+            environment={
+                'STRNADI_SEED': str(seed),
+                'STRNADI_FOLDS': ','.join(str(fold) for fold in folds),
+            },
             log_name=run_name(experiment, seed),
         )
     return [run_name(experiment, seed) for seed in seeds]
