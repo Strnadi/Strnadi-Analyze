@@ -25,7 +25,7 @@ has to be rewritten.
     modal volume get strnadi-ml runs/merged_190k_tags_fixed_directions "$STRNADI_WS/runs/"
 
     # 5. the service: POST /classify (multipart), POST /classify-json, GET /health (serving/app.py)
-    modal deploy modal-serverless/strnadi_modal.py
+    STRNADI_MODAL_SERVICE=1 modal deploy modal-serverless/strnadi_modal.py
     curl -F file=@recording.wav https://<workspace>--strnadi-classify.modal.run/classify
 
 Settings, read from the environment of the `modal` command:
@@ -37,6 +37,8 @@ Settings, read from the environment of the `modal` command:
     STRNADI_MODAL_CPU         CPU cores of a training container (default 8; all but two feed the data loaders)
     STRNADI_MODAL_MODEL       ONNX file of the service, relative to the volume
                               (default export/strnadi_classifier.onnx)
+    STRNADI_MODAL_SERVICE     1 = the app includes the service (needed for `modal deploy`; left out of
+                              training and evaluation runs)
     STRNADI_MODAL_PROXY_AUTH  1 = the service asks for Modal proxy tokens (Modal-Key / Modal-Secret
                               headers); without it the URL is public
 
@@ -62,6 +64,10 @@ GPU = os.environ.get('STRNADI_MODAL_GPU', 'T4')
 CPU = float(os.environ.get('STRNADI_MODAL_CPU', '8'))  # cores of a training container
 MODEL = os.environ.get('STRNADI_MODAL_MODEL', 'export/strnadi_classifier.onnx')
 PROXY_AUTH = os.environ.get('STRNADI_MODAL_PROXY_AUTH', '') == '1'
+# The service is part of the app only when asked for (and inside its own containers, where the
+# image sets the variable): otherwise every `modal run` of a training or an evaluation would
+# bring up a temporary public URL of it for as long as the job runs.
+SERVICE = os.environ.get('STRNADI_MODAL_SERVICE', '') == '1'
 
 app = modal.App('strnadi')
 # v2: no limit on the number of files and many containers may write at once (one per fold)
@@ -102,7 +108,15 @@ serve_image = (
     .pip_install(
         'onnxruntime', 'numpy', 'scipy', 'librosa', 'fastapi[standard]', 'python-multipart'
     )
-    .env({'STRNADI_WS': WORKSPACE, 'MODEL_PATH': f'{WORKSPACE}/{MODEL}', 'PYTHONPATH': CODE, 'THREADS': '2'})
+    .env(
+        {
+            'STRNADI_WS': WORKSPACE,
+            'MODEL_PATH': f'{WORKSPACE}/{MODEL}',
+            'PYTHONPATH': CODE,
+            'THREADS': '2',
+            'STRNADI_MODAL_SERVICE': '1',
+        }
+    )
     .workdir(CODE)
     .add_local_file(REPO / 'config.py', f'{CODE}/config.py')
     .add_local_dir(REPO / 'serving', f'{CODE}/serving', ignore=['**/__pycache__/**'])
@@ -210,21 +224,25 @@ def train(experiment: str, seeds: str = '0', folds: str = '0,1,2,3,4'):
 
 # ------------------------------------------------------------- any module of the repository
 @app.function(image=train_image, cpu=4, memory=16384, timeout=6 * 3600, volumes={WORKSPACE: volume})
-def run_module(module: str, arguments: list[str]):
-    python_module(module, arguments)
+def run_module(module: str, arguments: list[str], environment: dict[str, str] | None = None):
+    python_module(module, arguments, environment)
 
 
 @app.function(
     image=train_image, gpu=GPU, cpu=4, memory=16384, timeout=6 * 3600, volumes={WORKSPACE: volume}
 )
-def run_module_gpu(module: str, arguments: list[str]):
-    python_module(module, arguments)
+def run_module_gpu(module: str, arguments: list[str], environment: dict[str, str] | None = None):
+    python_module(module, arguments, environment)
 
 
 @app.local_entrypoint()
-def run(module: str, arguments: str = '', gpu: bool = False):
-    """modal run modal-serverless/strnadi_modal.py::run --module evaluation.element_frames --arguments "<run>" [--gpu]"""
-    (run_module_gpu if gpu else run_module).remote(module, arguments.split())
+def run(module: str, arguments: str = '', gpu: bool = False, environment: str = ''):
+    """modal run modal-serverless/strnadi_modal.py::run --module evaluation.element_frames --arguments "<run>" [--gpu]
+
+    `--environment "STRNADI_RECIPE=merged_190k_tags,STRNADI_SEED=1"` sets variables for the module.
+    """
+    variables = dict(pair.split('=', 1) for pair in environment.split(',') if pair)
+    (run_module_gpu if gpu else run_module).remote(module, arguments.split(), variables)
 
 
 @app.local_entrypoint()
@@ -290,24 +308,26 @@ def upload(experiments: str = '', also: str = '', everything: bool = False, batc
 
 
 # -------------------------------------------------------------------------------------- service
-@app.function(
-    image=serve_image,
-    cpu=2,
-    memory=2048,
-    timeout=600,
-    scaledown_window=300,  # a container stays warm for five minutes after its last request
-    volumes={WORKSPACE: volume.read_only()},
-)
-@modal.asgi_app(label='strnadi-classify', requires_proxy_auth=PROXY_AUTH)
-def classify():
-    """The FastAPI service of serving/app.py; the ONNX model is read from the volume.
+if SERVICE:
 
-    One request per container at a time (the handlers decode and classify inside the event loop);
-    Modal starts further containers under load. A web request may take up to 150 s.
-    """
-    from serving.app import app as service
+    @app.function(
+        image=serve_image,
+        cpu=2,
+        memory=2048,
+        timeout=600,
+        scaledown_window=300,  # a container stays warm for five minutes after its last request
+        volumes={WORKSPACE: volume.read_only()},
+    )
+    @modal.asgi_app(label='strnadi-classify', requires_proxy_auth=PROXY_AUTH)
+    def classify():
+        """The FastAPI service of serving/app.py; the ONNX model is read from the volume.
 
-    return service
+        One request per container at a time (the handlers decode and classify inside the event loop);
+        Modal starts further containers under load. A web request may take up to 150 s.
+        """
+        from serving.app import app as service
+
+        return service
 
 
 # The upload alone, without starting the app (no image is built and no GPU function registered,
