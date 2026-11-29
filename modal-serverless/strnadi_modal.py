@@ -34,6 +34,7 @@ Settings, read from the environment of the `modal` command:
     STRNADI_MODAL_WORKSPACE   where the volume is mounted (default: the local $STRNADI_WS,
                               the path inside the tables)
     STRNADI_MODAL_GPU         GPU of a training container (default T4; L4, A10, ... see modal.com/docs/guide/gpu)
+    STRNADI_MODAL_CPU         CPU cores of a training container (default 8; all but two feed the data loaders)
     STRNADI_MODAL_MODEL       ONNX file of the service, relative to the volume
                               (default export/strnadi_classifier.onnx)
     STRNADI_MODAL_PROXY_AUTH  1 = the service asks for Modal proxy tokens (Modal-Key / Modal-Secret
@@ -58,6 +59,7 @@ WORKSPACE = os.environ.get('STRNADI_MODAL_WORKSPACE') or os.environ.get('STRNADI
 if not WORKSPACE:
     raise SystemExit('set STRNADI_WS: the workspace path inside the tables')
 GPU = os.environ.get('STRNADI_MODAL_GPU', 'T4')
+CPU = float(os.environ.get('STRNADI_MODAL_CPU', '8'))  # cores of a training container
 MODEL = os.environ.get('STRNADI_MODAL_MODEL', 'export/strnadi_classifier.onnx')
 PROXY_AUTH = os.environ.get('STRNADI_MODAL_PROXY_AUTH', '') == '1'
 
@@ -148,8 +150,8 @@ def python_module(module, arguments=(), environment=None, log_name=None):
 @app.function(
     image=train_image,
     gpu=GPU,
-    cpu=8,
-    memory=32768,
+    cpu=CPU,  # the data loaders, not the GPU, limit the speed of these small networks
+    memory=16384,
     timeout=8 * 3600,
     retries=2,  # the trainer resumes a fold from its last epoch (`last.pt`) after a pre-emption
     volumes={WORKSPACE: volume},
@@ -159,7 +161,7 @@ def train_fold(experiment: str, fold: int, seed: int = 0):
     environment = {
         'STRNADI_FOLDS': str(fold),
         'STRNADI_SEED': str(seed),
-        'STRNADI_WORKERS': '6',
+        'STRNADI_WORKERS': str(max(2, int(CPU) - 2)),
         'STRNADI_THREADS': '2',
     }
     log_name = f'{run_name(experiment, seed)}_fold{fold}'
@@ -232,10 +234,9 @@ def export(run: str, name: str = 'strnadi_classifier', fixed_map: bool = False):
 
 
 # --------------------------------------------------------------------------------------- upload
-@app.local_entrypoint()
-def upload(experiments: str = '', also: str = '', everything: bool = False, batch: int = 100):
+def upload_files(experiments='', also='', everything=False, batch=100):
     """Copy what the experiments need from the local workspace ($STRNADI_WS) to the volume, or
-    with --everything the whole dataset (audio32k/ and data/ without data/meta/, 140 GB).
+    with `everything` the whole dataset (audio32k/ and data/ without data/meta/, 155 GB).
 
     Files already on the volume with the same size are skipped, so an interrupted upload can simply
     be started again.
@@ -262,7 +263,8 @@ def upload(experiments: str = '', also: str = '', everything: bool = False, batc
     todo = [relative for relative in sorted(files) if on_volume.get(relative) != files[relative]]
     total = sum(files[relative] for relative in todo)
     print(
-        f'{len(files) - len(todo)} of {len(files)} files are there; uploading {total / 1e9:.1f} GB'
+        f'{len(files) - len(todo)} of {len(files)} files are there; uploading {total / 1e9:.1f} GB',
+        flush=True,
     )
 
     sent = 0
@@ -275,6 +277,12 @@ def upload(experiments: str = '', also: str = '', everything: bool = False, batc
             f'  {min(first + batch, len(todo))} / {len(todo)} files, {sent / 1e9:.1f} GB',
             flush=True,
         )
+
+
+@app.local_entrypoint()
+def upload(experiments: str = '', also: str = '', everything: bool = False, batch: int = 100):
+    """modal run modal-serverless/strnadi_modal.py::upload --everything (see `upload_files`)"""
+    upload_files(experiments, also, everything, batch)
 
 
 # -------------------------------------------------------------------------------------- service
@@ -296,3 +304,18 @@ def classify():
     from serving.app import app as service
 
     return service
+
+
+# The upload alone, without starting the app (no image is built and no GPU function registered,
+# so it also works on an account that cannot run GPU functions yet):
+#     STRNADI_WS=... python modal-serverless/strnadi_modal.py --everything
+if __name__ == '__main__':
+    import argparse
+
+    parser = argparse.ArgumentParser(description='Upload workspace files to the Modal volume.')
+    parser.add_argument('--experiments', default='')
+    parser.add_argument('--also', default='')
+    parser.add_argument('--everything', action='store_true')
+    parser.add_argument('--batch', type=int, default=100)
+    arguments = parser.parse_args()
+    upload_files(arguments.experiments, arguments.also, arguments.everything, arguments.batch)
