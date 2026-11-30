@@ -12,6 +12,15 @@ whole recordings of held-out males that rule recognises 57 % of the complete BhB
 weighted mean recognises 98.5 % with the same model, and the vote curve finds 99.5 % of all
 annotated songs (docs/RESULTS.md, "From windows to songs").
 
+Near the end of a recording fewer windows can see a song: no window reaches past the last sample.
+A song that ends 0.6 s before the recording does collects about 1.4 votes where 7 are possible in
+the middle, and a fixed threshold of 1.5 lost one such song in four (and four in five of those
+that end 0.2 s before the recording does). The vote a peak needs is therefore the same share of
+what was possible at that moment (`possible_votes`); where every window exists it is unchanged.
+On clips of 4.4 to 12 s cut from held-out recordings so that they end 0.2 / 0.6 / 1.0 s after a
+song, 97.7 / 99.1 / 99.5 % of the songs are found (before: 18.9 / 74 / 94.5 %), with the same
+share of right labels; on the whole recordings nothing changes (99.5 % found, 97.4 % right).
+
 Used by the service (`serving/pipeline.py`), by the evaluation on whole recordings
 (`evaluation/whole_recording.py`) and by the harvest of new songs
 (`processing/harvest_songs_by_scan.py`).
@@ -33,6 +42,22 @@ def centred_weight(attention_peak):
     return np.minimum(rising, falling)
 
 
+def possible_votes(starts, hop_seconds, n_bins):
+    """The vote a song ending at each moment of the vote curve could collect.
+
+    Returns:
+        possible: (n_bins,) the sum of the weights of the scanned windows that hold the moment,
+            as if each heard the song with certainty.
+        full: the same sum in the middle of a long recording, where no window is missing.
+    """
+    reach = int(np.ceil(WINDOW_SECONDS / hop_seconds))
+    # weight of the vote of a window that starts j hops before the moment
+    per_offset = centred_weight(np.arange(reach + 1) * hop_seconds)
+    scanned = np.zeros(n_bins)
+    scanned[np.round(np.asarray(starts) / hop_seconds).astype(int)] = 1
+    return np.convolve(scanned, per_offset)[:n_bins], float(per_offset.sum())
+
+
 def detect_songs(
     starts, probabilities, attention_peak, hop_seconds, none_index, min_votes=None, extra=None
 ):
@@ -44,8 +69,10 @@ def detect_songs(
         attention_peak: (W,) time inside each window where the temporal attention is highest.
         hop_seconds: distance between window starts.
         none_index: index of the "no song" class.
-        min_votes: total vote weight a peak needs; default 0.6 / hop_seconds (three full-weight
-            windows at a 0.2 s hop).
+        min_votes: total vote weight a peak needs where no window is missing; default
+            0.6 / hop_seconds (three full-weight windows at a 0.2 s hop). Near the start and the
+            end of the recording, where fewer windows hold a moment, a peak needs the same share
+            of the votes that are possible there.
         extra: (W, D) further outputs of every window (its embedding, ...), or None.
 
     Returns:
@@ -79,9 +106,13 @@ def detect_songs(
         smoothed_extra = np.stack(
             [np.convolve(column, kernel, mode='same') for column in extra_votes.T], axis=1
         )
+    # what a peak needs: `min_votes` where every window exists, less in proportion at the edges
+    possible, full = possible_votes(starts, hop_seconds, n_bins)
+    needed = min_votes * possible / full
+
     detections = []
     reach = int(round(1.0 / hop_seconds))  # a peak must be the highest point within +-1 s
-    for index in np.flatnonzero(smoothed >= min_votes):
+    for index in np.flatnonzero((smoothed >= needed) & (smoothed > 0)):
         neighbourhood = smoothed[max(0, index - reach) : index + reach + 1]
         time = index * hop_seconds
         if smoothed[index] < neighbourhood.max() or (

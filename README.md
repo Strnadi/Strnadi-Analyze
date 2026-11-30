@@ -110,7 +110,12 @@ python -m tests.test_training      # losses, augmentations, every trainer path (
 python -m tests.test_experiments   # every experiment script, in dry-run mode
 python -m tests.check_names        # static check of all files
 python -m tests.check_parity       # research checkpoints reproduce their stored predictions
-python -m tests.check_serving model.onnx
+python -m tests.check_serving_logic   # the service's logic on simulated recordings of every length (no model needed)
+python -m tests.check_serving_elements   # element decoding, stitching, the gate's window mask (no model needed)
+python -m tests.check_serving model.onnx [detector.onnx]        # a real recording, then awkward inputs
+python -m tests.check_service_http model.onnx [detector.onnx]   # uploads of every kind: 200 or 400, never a crash
+python -m tests.check_service_on_clips model.onnx [detector.onnx]        # 3.5 s to 8 s clips of held-out songs
+python -m tests.check_service_on_recordings model.onnx [n] [0] [detector.onnx]   # whole held-out recordings
 ```
 
 Code style: `uvx ruff format .` (settings in `pyproject.toml`).

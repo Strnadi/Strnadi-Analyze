@@ -6,7 +6,8 @@
 service image has none). This runs both on the same random tag tracks and compares them, then
 checks the pieces only the service has: a track stitched from overlapping windows equals the
 track the windows were cut from, and elements are grouped into songs with the class their ending
-spells.
+spells. Two rules that broke on short clips are checked as well: no element past the end of the
+recording, and the mask of the detector gate for scans of one and two windows.
 """
 
 import numpy as np
@@ -85,6 +86,33 @@ def main():
         (14.0, 14.4),
     ]
     print('grouping: three songs, labelled BC, Unfinished and other')
+
+    # a recording that ends inside a frame: no element is reported past its last sample
+    track = np.zeros((88, len(elements.TAGS)))
+    track[:, 0] = 1.0
+    track[60:, :] = 0.0
+    track[60:, elements.TAGS.index('B')] = 1.0  # a B that runs to the last frame (3.48-3.52 s)
+    (last,) = elements.track_elements(track, duration=3.5)
+    assert last['name'] == 'B' and last['end'] == 3.5, last
+    assert elements.track_elements(track)[0]['end'] == 3.52
+    # ... also when the recording is a sample short of a round time (3.99996875 s rounds to 4.0)
+    full = np.zeros((100, len(elements.TAGS)))
+    full[:, elements.TAGS.index('phrase')] = 1.0
+    (whole,) = elements.track_elements(full, duration=127999 / 32000)
+    assert whole['end'] == 127999 / 32000, whole
+    print('duration: an element in the last frame ends with the recording')
+
+    # the detector gate keeps every window that fires and its two neighbours, for any number of
+    # windows (one and two windows crashed the service once: the mask came back three long)
+    from serving.pipeline import SongClassifier
+
+    for n_windows in range(0, 7):
+        for code in range(2**n_windows):
+            fires = np.array([bool(code >> bit & 1) for bit in range(n_windows)], bool)
+            keep = SongClassifier.with_neighbours(fires)
+            expected = [any(fires[max(0, index - 1) : index + 2]) for index in range(n_windows)]
+            assert keep.shape == fires.shape and keep.tolist() == expected, (fires, keep)
+    print('gate: the mask of windows is as long as the scan for 0 to 6 windows')
 
 
 if __name__ == '__main__':

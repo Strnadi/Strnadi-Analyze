@@ -167,7 +167,12 @@ def class_of_ending(ending, dialects=None):
 
 
 def track_elements(
-    track, names=TAGS, frame_seconds=FRAME_SECONDS, min_confidence=0.0, min_refined_share=0.5
+    track,
+    names=TAGS,
+    frame_seconds=FRAME_SECONDS,
+    min_confidence=0.0,
+    min_refined_share=0.5,
+    duration=None,
 ):
     """The tag track of a recording -> its elements, in time order.
 
@@ -180,7 +185,10 @@ def track_elements(
     - `min_confidence`: a run below it is not reported. Off by default: on the held-out
       recordings 0.5 changed nothing for the better (elements counted right 94.9 % without it,
       94.3 % with it).
+    - `duration`: length of the recording in seconds. No element is reported past it (the last
+      frame may reach up to one frame beyond the last sample).
     """
+    limit = np.inf if duration is None else duration
     runs = decode_runs(track.argmax(1), names)
     elements = []
     for (name, first, end), (_, start, finish) in zip(runs, refine_boundaries(track, runs, names)):
@@ -192,8 +200,9 @@ def track_elements(
         elements.append(
             {
                 'name': name,
-                'start': round(start * frame_seconds, 3),
-                'end': round(finish * frame_seconds, 3),
+                # rounded first: rounding a time just under the limit could lift it over
+                'start': min(round(start * frame_seconds, 3), limit),
+                'end': min(round(finish * frame_seconds, 3), limit),
                 'confidence': round(confidence, 3),
             }
         )

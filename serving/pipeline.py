@@ -31,6 +31,10 @@ Further outputs of the graph are used when it has them (`serving/export_onnx.py`
   graph are not comparable with each other.
 - `map`, the place on the fixed map (models trained with fixed class directions).
 
+A recording of one window (4.4 s or shorter) is not scanned: there is nothing to vote on, and a
+single window can never reach the vote a song needs. It is the clip the model was trained on, so
+its class is the window's class (`SongClassifier.scan`).
+
 A graph exported with `--network-only` takes the STFT power of a window instead of its waveform.
 The STFT is then computed here, once for all the overlapping windows of a scan
 (`serving/spectrogram.py`), instead of ten times over inside the graph; the answers are the same.
@@ -189,7 +193,11 @@ class SongClassifier:
         """
         # Digital silence (decoder delay, zero padding) is filled like in training: a black block
         # after a song reads as "no ending".
-        y = fill_zero_runs(np.asarray(y, np.float32))
+        y = np.asarray(y, np.float32)
+        if y.ndim != 1:
+            raise ValueError(f'a mono waveform is expected, got an array of shape {y.shape}')
+        # a float file may hold NaN or infinity; they would spread through every window they touch
+        y = fill_zero_runs(np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0))
         track = None
         if self.has_attention:
             songs, track = self.scan(y)
@@ -244,11 +252,22 @@ class SongClassifier:
             np.concatenate([collected[name] for name in extra_names], 1) if extra_names else None
         )
 
+        if len(starts) == 1:
+            # One window: nothing to vote on, and one vote can never reach the vote a song needs
+            # (0.6 / SCAN_HOP = 1.5 windows). The window is the clip the model was trained on, so
+            # it is a song when the window hears one, by the rule that lets a window vote.
+            hears_song = 1 - probabilities[0, none_index] > 0.5
+            detections = [(float(attention_peak[0]), None, probabilities[0])] if hears_song else []
+            if hears_song and extra is not None:
+                detections[0] += (extra[0],)
+        else:
+            detections = detect_songs(
+                starts, probabilities, attention_peak, SCAN_HOP, none_index, extra=extra
+            )
         songs = []
-        for detection in detect_songs(
-            starts, probabilities, attention_peak, SCAN_HOP, none_index, extra=extra
-        ):
-            ending, mean_probabilities = detection[0], detection[2]
+        for detection in detections:
+            # the attention of a padded clip may peak in the padding: the song ends with the audio
+            ending, mean_probabilities = min(detection[0], recording_seconds), detection[2]
             # a detection asserts a song: report its most likely class other than "None"
             song_probabilities = mean_probabilities.copy()
             song_probabilities[none_index] = 0
@@ -274,8 +293,10 @@ class SongClassifier:
 
         track = None
         if self.has_elements:
-            track = self.tag_track(y, starts[keep], window_tags, tail=bool(keep[-1]))
-            self.attach_elements(songs, track)
+            track = self.tag_track(
+                y, starts[keep], window_tags, tail=bool(keep[-1]), seconds=recording_seconds
+            )
+            self.attach_elements(songs, track, recording_seconds)
         return songs, track
 
     def flagged_windows(self, y, sample_starts, none_index):
@@ -288,16 +309,29 @@ class SongClassifier:
             self.detector, self.detector_feed, y, sample_starts, ['probs'], 64
         )
         fires = 1 - probabilities[0][:, none_index] >= self.detector_threshold
-        return np.convolve(fires, np.ones(3), mode='same') > 0
+        return self.with_neighbours(fires)
 
-    def tag_track(self, y, starts, window_tags, tail=True):
+    @staticmethod
+    def with_neighbours(fires):
+        """The windows that fire and one window on either side of each: as long as `fires`,
+        also for one or two windows (`np.convolve(..., mode='same')` returns three values then)."""
+        keep = fires.copy()
+        keep[1:] |= fires[:-1]
+        keep[:-1] |= fires[1:]
+        return keep
+
+    def tag_track(self, y, starts, window_tags, tail=True, seconds=None):
         """One continuous track of tag probabilities for the recording (serving/elements.py).
 
         The scan stops at the last whole window; when the recording goes on after it, one more
         window that ends with the recording covers the rest (for the tags only: the song scan is
         left exactly as it was evaluated).
+
+        `seconds` is the length of the recording when `y` was padded to one window: the track
+        ends with the recording, not with the padding.
         """
-        n_frames = int(np.ceil(len(y) / SR / self.frame_seconds))
+        seconds = len(y) / SR if seconds is None else seconds
+        n_frames = int(np.ceil(seconds / self.frame_seconds))
         last_start = (len(y) - WIN) / SR
         if tail and last_start - starts[-1] > self.frame_seconds:
             tail_tags = self._run(self.sess, self.feed, y, [len(y) - WIN], ['elements'], 1)[0]
@@ -305,7 +339,7 @@ class SongClassifier:
             starts = np.append(starts, last_start)
         return song_elements.stitch(window_tags, starts, n_frames, self.frame_seconds)
 
-    def attach_elements(self, songs, track):
+    def attach_elements(self, songs, track, duration=None):
         """Give every detected song the elements that belong to it.
 
         The tag track is decoded into songs of its own (phrase, then terminal elements). A
@@ -315,7 +349,9 @@ class SongClassifier:
         than `MIN_MEASURED_SONG` (the fixed span around the ending is kept then).
         """
         tagged = song_elements.group_songs(
-            song_elements.track_elements(track, self.tags, self.frame_seconds, self.min_element)
+            song_elements.track_elements(
+                track, self.tags, self.frame_seconds, self.min_element, duration=duration
+            )
         )
         taken = set()
         for song in songs:
@@ -434,7 +470,7 @@ class SongClassifier:
 
         if track is not None:
             result['elements'] = song_elements.track_elements(
-                track, self.tags, self.frame_seconds, self.min_element
+                track, self.tags, self.frame_seconds, self.min_element, duration=duration
             )
             if tags:
                 result['tags'] = {
