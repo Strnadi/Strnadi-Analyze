@@ -31,8 +31,15 @@ Further outputs of the graph are used when it has them (`serving/export_onnx.py`
   graph are not comparable with each other.
 - `map`, the place on the fixed map (models trained with fixed class directions).
 
+A graph exported with `--network-only` takes the STFT power of a window instead of its waveform.
+The STFT is then computed here, once for all the overlapping windows of a scan
+(`serving/spectrogram.py`), instead of ten times over inside the graph; the answers are the same.
+The classifier and the detector may each be of either kind. This is also what makes the detector
+gate pay: a waveform detector spends as long on its own STFT as it saves the classifier.
+
 Digital silence in the upload is filled with background noise, as in training. The model is an ONNX
-graph exported by `serving/export_onnx.py`; peak normalisation is inside the graph.
+graph exported by `serving/export_onnx.py`; peak normalisation is inside the graph (for a
+network-only graph: applied to the power here).
 """
 
 import numpy as np
@@ -40,6 +47,7 @@ from processing.audio_repair import background_noise, fill_zero_runs
 from processing.segment import segment_songs
 from serving import elements as song_elements
 from serving.scan import detect_songs
+from serving.spectrogram import windows_power
 
 SR, WIN = 32000, 128000
 OFFSETS = (-0.6, -0.4, -0.2)
@@ -93,22 +101,57 @@ class SongClassifier:
         )
         self.detector_threshold = detector_threshold
         self.last_scan = None
+        self.feed = self._feed_of(self.sess)
+        self.detector_feed = self._feed_of(self.detector) if self.detector else None
 
-    def _windows(self, y, starts):
-        if (
-            len(y) < WIN
-        ):  # same rule as training: pad with the recording's own background, never zeros
-            y = np.concatenate([y, background_noise(y, WIN - len(y))])
-        out = []
-        for t in starts:
-            i0 = max(0, min(int(round(t * SR)), len(y) - WIN))
-            out.append(y[i0 : i0 + WIN])
-        return np.stack(out).astype(np.float32)
+    @staticmethod
+    def _feed_of(session):
+        """What a graph is fed: {'input': 'waveform'}, or for a network-only graph
+        {'input': 'power', 'n_fft', 'hop', 'bins'}: the STFT it was trained on, from its metadata."""
+        metadata = session.get_modelmeta().custom_metadata_map
+        name = session.get_inputs()[0].name
+        if name != 'power':
+            return {'input': name}
+        if int(metadata.get('window_samples', WIN)) != WIN:
+            raise ValueError(f'the graph was exported for windows of another length than {WIN}')
+        if 'bin_lo' not in metadata:
+            raise ValueError('a network-only graph of an earlier layout: export it again')
+        return {
+            'input': name,
+            'n_fft': int(metadata['n_fft']),
+            'hop': int(metadata['hop']),
+            'bins': (int(metadata['bin_lo']), int(metadata['bin_hi'])),
+        }
 
-    def _predict(self, X, bs=16):
-        return np.concatenate(
-            [self.sess.run(['probs'], {'waveform': X[i : i + bs]})[0] for i in range(0, len(X), bs)]
-        )
+    def _run(self, session, feed, y, sample_starts, outputs, batch):
+        """Run a graph on the windows of `y` that start at `sample_starts`; one array per output.
+
+        Windows are cut batch by batch (a long recording is never copied whole); for a
+        network-only graph the batch's STFT frames are computed once and shared.
+        """
+        collected = [[] for _ in outputs]
+        for first in range(0, len(sample_starts), batch):
+            starts = sample_starts[first : first + batch]
+            if feed['input'] == 'power':
+                data = windows_power(y, starts, WIN, feed['n_fft'], feed['hop'], feed['bins'])
+            else:
+                data = np.stack([y[start : start + WIN] for start in starts]).astype(np.float32)
+            for store, values in zip(collected, session.run(outputs, {feed['input']: data})):
+                store.append(values)
+        return [np.concatenate(values) for values in collected]
+
+    @staticmethod
+    def _padded(y):
+        """A recording shorter than one window is padded as in training: with its own background,
+        never with zeros."""
+        if len(y) >= WIN:
+            return y
+        return np.concatenate([y, background_noise(y, WIN - len(y))]).astype(np.float32)
+
+    @staticmethod
+    def _sample_starts(y, starts):
+        """Start times in seconds -> first samples of whole windows inside `y`."""
+        return [max(0, min(int(round(time * SR)), len(y) - WIN)) for time in starts]
 
     def songs(self, y):
         segs, _ = segment_songs(y, hi=10, lo=4, max_gap=0.3, min_dur=0.4, max_dur=6.0)
@@ -163,9 +206,10 @@ class SongClassifier:
                 `label_from_elements` and `interval_source`.
             track: (frames, n_tags) tag probabilities of the whole recording, or None.
         """
-        duration = max(len(y), WIN) / SR
-        starts = np.arange(0, duration - WIN / SR + 1e-6, SCAN_HOP)
-        windows = self._windows(y, starts)
+        recording_seconds = len(y) / SR
+        y = self._padded(y)
+        starts = np.arange(0, len(y) / SR - WIN / SR + 1e-6, SCAN_HOP)
+        sample_starts = self._sample_starts(y, starts)
         wanted = ['probs', 'att'] + [
             name
             for name, there in (
@@ -176,22 +220,17 @@ class SongClassifier:
             if there
         ]
         none_index = self.labels.index('None')
-        keep = self.flagged_windows(windows, none_index)
-        self.last_scan = {'windows': len(windows), 'classified': int(keep.sum())}
-        collected = {name: [] for name in wanted}
-        kept_windows = windows[keep]
-        for first in range(0, len(kept_windows), 16):
-            batch = self.sess.run(wanted, {'waveform': kept_windows[first : first + 16]})
-            for name, values in zip(wanted, batch):
-                collected[name].append(values)
+        keep = self.flagged_windows(y, sample_starts, none_index)
+        self.last_scan = {'windows': len(sample_starts), 'classified': int(keep.sum())}
         if not keep.any():
             return [], None
-        collected = {name: np.concatenate(values) for name, values in collected.items()}
+        kept_starts = [start for start, kept in zip(sample_starts, keep) if kept]
+        collected = dict(zip(wanted, self._run(self.sess, self.feed, y, kept_starts, wanted, 32)))
         window_tags = collected.pop('elements', None)
         if not keep.all():
             # a window the detector did not flag holds no song: class "None", no vote
             for name, values in collected.items():
-                full = np.zeros((len(windows),) + values.shape[1:], values.dtype)
+                full = np.zeros((len(sample_starts),) + values.shape[1:], values.dtype)
                 if name == 'probs':
                     full[:, none_index] = 1
                 full[keep] = values
@@ -217,7 +256,7 @@ class SongClassifier:
             song = {
                 'interval': (
                     max(0.0, ending - SONG_BEFORE_ENDING),
-                    min(len(y) / SR, ending + SONG_AFTER_ENDING),
+                    min(recording_seconds, ending + SONG_AFTER_ENDING),
                 ),
                 'interval_source': 'ending',
                 'ending': float(ending),
@@ -239,22 +278,16 @@ class SongClassifier:
             self.attach_elements(songs, track)
         return songs, track
 
-    def flagged_windows(self, windows, none_index):
+    def flagged_windows(self, y, sample_starts, none_index):
         """Which windows the classifier has to look at: all of them without a detector; with
         one, those where it hears a song (`1 - p(None)` at or above the threshold) and one
         window on either side, so that the vote curve of a song stays whole."""
         if self.detector is None:
-            return np.ones(len(windows), bool)
-        p_song = np.concatenate(
-            [
-                1
-                - self.detector.run(['probs'], {'waveform': windows[first : first + 64]})[0][
-                    :, none_index
-                ]
-                for first in range(0, len(windows), 64)
-            ]
+            return np.ones(len(sample_starts), bool)
+        probabilities = self._run(
+            self.detector, self.detector_feed, y, sample_starts, ['probs'], 64
         )
-        fires = p_song >= self.detector_threshold
+        fires = 1 - probabilities[0][:, none_index] >= self.detector_threshold
         return np.convolve(fires, np.ones(3), mode='same') > 0
 
     def tag_track(self, y, starts, window_tags, tail=True):
@@ -264,11 +297,11 @@ class SongClassifier:
         window that ends with the recording covers the rest (for the tags only: the song scan is
         left exactly as it was evaluated).
         """
-        n_frames = int(np.ceil(max(len(y), WIN) / SR / self.frame_seconds))
-        last_start = max(len(y), WIN) / SR - WIN / SR
+        n_frames = int(np.ceil(len(y) / SR / self.frame_seconds))
+        last_start = (len(y) - WIN) / SR
         if tail and last_start - starts[-1] > self.frame_seconds:
-            tail = self.sess.run(['elements'], {'waveform': self._windows(y, [last_start])})[0]
-            window_tags = np.concatenate([window_tags, tail])
+            tail_tags = self._run(self.sess, self.feed, y, [len(y) - WIN], ['elements'], 1)[0]
+            window_tags = np.concatenate([window_tags, tail_tags])
             starts = np.append(starts, last_start)
         return song_elements.stitch(window_tags, starts, n_frames, self.frame_seconds)
 
@@ -315,7 +348,9 @@ class SongClassifier:
         if not events:
             return []
         starts = [self.window_start(s0, s1, o) for s0, s1 in events for o in OFFSETS]
-        P = self._predict(self._windows(y, starts)).reshape(len(events), len(OFFSETS), -1).mean(1)
+        y = self._padded(y)
+        P = self._run(self.sess, self.feed, y, self._sample_starts(y, starts), ['probs'], 16)[0]
+        P = P.reshape(len(events), len(OFFSETS), -1).mean(1)
         return [
             {'interval': event, 'interval_source': 'segmenter', 'probabilities': probabilities}
             for event, probabilities in zip(events, P)

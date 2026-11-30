@@ -19,7 +19,16 @@ the export graph. (The research exporter only checked the second; the audit aske
 For phones: ONNX Runtime Mobile runs this file directly; a TFLite build can be produced from it with `onnx2tf`,
 after which the same parity check must be repeated on the .tflite (not done here).
 
-Usage: python -m serving.export_onnx <model.pt | run_dir> <out.onnx> [--fixed-map]
+With `--network-only` the graph starts after the STFT: its input is `power` (B, frames, bins),
+the STFT power of the peak-normalised window in the bins the model's filterbank uses, which the
+service computes once for all the overlapping windows of a scan (`serving/spectrogram.py`). The
+filterbank, the normalisation and the network stay in the graph. The frames are the model's own
+(its `hop`, `n_fft` and the bin range `bin_lo`, `bin_hi` are in the metadata: 10 ms frames for the
+classifiers, 20 ms for the detectors), so the graph gives exactly what the waveform graph gives; the check at the end compares it, fed by the service's STFT, with the trained model on the
+waveform. (Feeding a detector every second frame of the classifier's STFT instead would shift its
+frames by 5 ms; that moved its answer by up to 0.13 and was dropped.)
+
+Usage: python -m serving.export_onnx <model.pt | run_dir> <out.onnx> [--fixed-map] [--network-only]
 """
 
 import os
@@ -27,9 +36,10 @@ import sys
 import numpy as np
 import torch
 import torch.nn as nn
-from config import CLASSES, WIN_S
+from config import CLASSES, SR, WIN_S
 from losses.element_ctc import FRAME_TAGS
 from losses.fixed_prototypes import MAP_ANCHORS, fixed_prototypes
+from serving.spectrogram import windows_power
 from training.checkpoint import load_model, run_checkpoints, export_mode
 
 
@@ -40,11 +50,24 @@ class Deploy(nn.Module):
         models: the trained models.
         fixed_map: True adds the output `map`, the place of the window on the fixed map (the same
             read-out as `losses.fixed_prototypes.map_coordinates`, per model, then averaged).
+        network_only: True makes the input the STFT power of the normalised window, (B, frames,
+            bins) at the models' hop and in their filterbank's bins, instead of the waveform.
     """
 
-    def __init__(self, models, fixed_map=False):
+    def __init__(self, models, fixed_map=False, network_only=False):
         super().__init__()
         self.models = nn.ModuleList(models)
+        self.network_only = network_only
+        first = models[0].frontend.stft  # a single-resolution front-end
+        self.n_fft, self.hop, self.bins = first.n_fft, first.hop, (first.bin_lo, first.bin_hi)
+        for model in models:  # one STFT has to serve them all
+            stft = model.frontend.stft
+            same = (stft.n_fft, stft.hop, stft.bin_lo, stft.bin_hi) == (
+                self.n_fft,
+                self.hop,
+                *self.bins,
+            )
+            assert same or not network_only, 'the models do not share one STFT'
         self.has_elements = all(getattr(m, 'element_head', None) is not None for m in models)
         self.fixed_map = fixed_map
         if fixed_map:
@@ -63,11 +86,22 @@ class Deploy(nn.Module):
             names.append('map')
         return names
 
+    @staticmethod
+    def spectrogram(model, power):
+        """The model's own front-end from the STFT power on: its filterbank and its
+        normalisation. `power` is (B, frames, bins), the order the service computes it in; the
+        filterbank is applied in that order (`fb @ power` with the axes swapped), so that the
+        large array is never transposed, only the bands."""
+        frontend = model.frontend
+        bands = torch.matmul(power, frontend.bank.fb.T).transpose(1, 2)  # (B, bands, frames)
+        return frontend.norm(bands)
+
     def forward(self, wave):
-        wave = wave / wave.abs().amax(dim=1, keepdim=True).clamp_min(1e-6) * 0.5
+        if not self.network_only:
+            wave = wave / wave.abs().amax(dim=1, keepdim=True).clamp_min(1e-6) * 0.5
         probs, emb, att, elements, place = 0, 0, 0, 0, 0
         for m in self.models:
-            out = m(wave)
+            out = m(self.spectrogram(m, wave) if self.network_only else wave)
             probs = probs + torch.softmax(out['logits'], 1)
             emb = emb + out['emb']
             att = att + out['att']  # temporal attention: where in the window the model looks
@@ -88,23 +122,45 @@ class Deploy(nn.Module):
 def main():
     arguments = [argument for argument in sys.argv[1:] if not argument.startswith('--')]
     spec, out_path = arguments[0], arguments[1]
+    network_only = '--network-only' in sys.argv
     torch.set_num_threads(int(os.environ.get('THREADS', 2)))
     models = [load_model(p) for p in run_checkpoints(spec)]
     dep = Deploy(models, fixed_map='--fixed-map' in sys.argv).eval()
-    x = torch.randn(2, 128000) * 0.1
+    window_samples = int(WIN_S * SR)
+
+    def graph_input(wave):
+        """What the exported graph is fed for these windows."""
+        if not network_only:
+            return wave
+        starts = [index * window_samples for index in range(len(wave))]
+        power = windows_power(
+            wave.numpy().reshape(-1), starts, window_samples, dep.n_fft, dep.hop, dep.bins
+        )
+        return torch.from_numpy(power)
+
+    x = torch.randn(2, window_samples) * 0.1
     with torch.no_grad():
-        ref_fft = dep(x)
-        export_mode(dep, True)
-        ref = dep(x)
+        ref_fft = dep(x)  # the trained model on the waveform, training-path STFT
+        if network_only:
+            dep.network_only = True
+        else:
+            export_mode(dep, True)
+        ref = dep(graph_input(x))
     d_path = float((ref_fft[0] - ref[0]).abs().max())
-    print('FFT path vs export (conv) path, max |dp|:', d_path)
+    print(
+        'trained model on the waveform vs '
+        + ("the network on the service's STFT" if network_only else 'export (conv) path')
+        + ', max |dp|:',
+        d_path,
+    )
+    input_name = 'power' if network_only else 'waveform'
     torch.onnx.export(
         dep,
-        (x,),
+        (graph_input(x),),
         out_path,
-        input_names=['waveform'],
+        input_names=[input_name],
         output_names=dep.output_names,
-        dynamic_axes={name: {0: 'batch'} for name in ['waveform'] + dep.output_names},
+        dynamic_axes={name: {0: 'batch'} for name in [input_name] + dep.output_names},
         opset_version=17,
         dynamo=False,
     )
@@ -115,7 +171,16 @@ def main():
         'labels': ','.join(CLASSES),
         'outputs': ','.join(dep.output_names),
         'models': str(len(models)),
+        'input': input_name,
     }
+    if network_only:
+        metadata.update(
+            n_fft=str(dep.n_fft),
+            hop=str(dep.hop),
+            bin_lo=str(dep.bins[0]),
+            bin_hi=str(dep.bins[1]),
+            window_samples=str(window_samples),
+        )
     if dep.has_elements:
         frames = ref[dep.output_names.index('elements')].shape[-1]
         metadata.update(tags=','.join(FRAME_TAGS), frame_seconds=repr(WIN_S / frames))
@@ -126,16 +191,15 @@ def main():
     onnx.save(graph, out_path)
 
     sess = ort.InferenceSession(out_path, providers=['CPUExecutionProvider'])
-    x5 = (
-        torch.randn(5, 128000) * 0.1
-    )  # a batch size other than the traced one: catches baked-in shapes
+    # a batch size other than the traced one: catches baked-in shapes
+    x5 = torch.randn(5, window_samples) * 0.1
     with torch.no_grad():
-        ref = dep(x5)
-    got = sess.run(None, {'waveform': x5.numpy()})
+        ref = dep(graph_input(x5))
+    got = sess.run(None, {input_name: graph_input(x5).numpy()})
     # every output is compared, not only the class probabilities
     d = max(float(np.abs(g - r.numpy()).max()) for g, r in zip(got, ref))
     print(
-        f'outputs {dep.output_names}; '
+        f'input {input_name}; outputs {dep.output_names}; '
         f'ONNX Runtime vs PyTorch, max |dp|: {d:.2e}; size {os.path.getsize(out_path) / 1e6:.1f} MB; '
         f'params {sum(p.numel() for p in dep.parameters()) / 1e6:.2f} M'
     )

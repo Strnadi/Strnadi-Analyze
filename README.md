@@ -86,6 +86,7 @@ python -m evaluation.embedding_map <run>              # 2-D map of held-out clip
 python -m evaluation.review_sheets <run>              # spectrogram sheets of disputed labels
 evaluation/research_session/post_eval.sh <run>                         # external test sets as well
 python -m serving.export_onnx <run_dir> model.onnx    # export + parity check (backend)
+python -m serving.export_onnx <run_dir> network.onnx --network-only   # the same model without its STFT: the service computes it once per scan
 python -m serving.export_tflite model.onnx            # phone build; needs onnx2tf + TensorFlow
 python -m tests.check_tflite <run_dir> model_tflite/*.tflite   # the same parity check for the phone build
 docker compose up --build                             # service on :8000 (POST /classify)

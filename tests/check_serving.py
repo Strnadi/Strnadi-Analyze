@@ -40,15 +40,16 @@ def main():
         )
     print(f'detected {hit} of {len(truth)}')
     seg = out['segments'][0] if out['segments'] else None
+    # the keys of the first contract are always there; newer graphs add to them (pipeline.response)
     assert seg is None or (
         abs(sum(seg['fullPredictions'].values()) - 1) < 1e-3
-        and set(seg) == {'interval', 'label', 'isRepresentant', 'fullPredictions'}
+        and {'interval', 'label', 'isRepresentant', 'fullPredictions'} <= set(seg)
     )
-    assert clf.classify(np.zeros(5 * SR, np.float32)) == {
-        'representantId': -1,
-        'segments': [],
-    }  # silence: no crash, empty result
+    silence = clf.classify(np.zeros(5 * SR, np.float32))  # silence: no crash, empty result
+    assert silence['representantId'] == -1 and silence['segments'] == []
     assert isinstance(clf.classify(y[:SR])['segments'], list)  # shorter than one window
+    exact = clf.classify(y[: 4 * SR])  # exactly one window
+    assert isinstance(exact['segments'], list) and exact['duration'] == 4.0
     print('serving ok')
 
 

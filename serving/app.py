@@ -14,6 +14,13 @@ fullPredictions`) is still there; with a model that tags elements each song also
 elements with start and end, its measured interval, the class its elements spell, and its
 embedding.
 
+MODEL_PATH is an ONNX graph of `serving/export_onnx.py`: either the ordinary one, which takes the
+waveform and needs nothing else, or one exported with `--network-only`, which is fed the STFT
+power computed once per scan (`serving/spectrogram.py`). The answers are the same and a scan
+takes 1.45 times less; with a network-only detector as well, 2.1 times less than without a gate
+(25 held-out recordings, 4 threads; `tests/check_serving_spectrogram.py`).
+DETECTOR_PATH may be of either kind too.
+
 Environment: MODEL_PATH, MODEL_LABELS, MIN_CONFIDENCE_PERCENT, MIN_REPRESENTANT_CONFIDENCE_PERCENT,
 MIN_ELEMENT_CONFIDENCE_PERCENT, DETECTOR_PATH (optional ONNX graph of a small song detector: the
 classifier then only sees the windows it flags), DETECTOR_THRESHOLD_PERCENT, THREADS, MODEL_LOG_FILE (optional second log target, tailed by the Vast.ai worker).

@@ -36,15 +36,17 @@ Settings, read from the environment of the `modal` command:
     STRNADI_MODAL_GPU         GPU of a training container (default T4; L4, A10, ... see modal.com/docs/guide/gpu)
     STRNADI_MODAL_CPU         CPU cores of a training container (default 8; all but two feed the data loaders)
     STRNADI_MODAL_MODEL       ONNX file of the service, relative to the volume
-                              (default export/strnadi_classifier.onnx)
+                              (default export/strnadi_classifier.onnx); a waveform graph or a
+                              `--network-only` one
+    STRNADI_MODAL_DETECTOR    optional ONNX file of a small song detector, relative to the volume:
+                              the classifier then only sees the windows it flags
     STRNADI_MODAL_SERVICE     1 = the app includes the service (needed for `modal deploy`; left out of
                               training and evaluation runs)
     STRNADI_MODAL_PROXY_AUTH  1 = the service asks for Modal proxy tokens (Modal-Key / Modal-Secret
                               headers); without it the URL is public
 
-Not verified here: nothing in this file has run on Modal (no account on the machine it was written
-on). The file imports and its functions are registered with modal 1.6.4; the names follow
-modal.com/docs as of 2026-11-29.
+Run on Modal with modal 1.6.4 (2026-11-29): the upload, `train` (30 folds on T4) and `run`.
+Not run there yet: the deployed service.
 """
 
 import os
@@ -63,6 +65,7 @@ if not WORKSPACE:
 GPU = os.environ.get('STRNADI_MODAL_GPU', 'T4')
 CPU = float(os.environ.get('STRNADI_MODAL_CPU', '8'))  # cores of a training container
 MODEL = os.environ.get('STRNADI_MODAL_MODEL', 'export/strnadi_classifier.onnx')
+DETECTOR = os.environ.get('STRNADI_MODAL_DETECTOR', '')
 PROXY_AUTH = os.environ.get('STRNADI_MODAL_PROXY_AUTH', '') == '1'
 # The service is part of the app only when asked for (and inside its own containers, where the
 # image sets the variable): otherwise every `modal run` of a training or an evaluation would
@@ -112,6 +115,7 @@ serve_image = (
         {
             'STRNADI_WS': WORKSPACE,
             'MODEL_PATH': f'{WORKSPACE}/{MODEL}',
+            'DETECTOR_PATH': f'{WORKSPACE}/{DETECTOR}' if DETECTOR else '',
             'PYTHONPATH': CODE,
             'THREADS': '2',
             'STRNADI_MODAL_SERVICE': '1',
@@ -246,11 +250,20 @@ def run(module: str, arguments: str = '', gpu: bool = False, environment: str = 
 
 
 @app.local_entrypoint()
-def export(run: str, name: str = 'strnadi_classifier', fixed_map: bool = False):
-    """Fold models of a run averaged into `export/<name>.onnx` on the volume (serving/export_onnx.py)."""
+def export(
+    run: str, name: str = 'strnadi_classifier', fixed_map: bool = False, network_only: bool = False
+):
+    """Fold models of a run averaged into `export/<name>.onnx` on the volume (serving/export_onnx.py).
+
+    `--network-only`: the graph takes the STFT power instead of the waveform; the service then
+    computes the STFT once per scan (1.45 times faster, same answers). Give it another `--name`
+    than the waveform graph, which stays the one that works on its own.
+    """
     arguments = [f'{WORKSPACE}/runs/{run}', f'{WORKSPACE}/export/{name}.onnx']
     if fixed_map:
         arguments.append('--fixed-map')
+    if network_only:
+        arguments.append('--network-only')
     run_module.remote('serving.export_onnx', arguments)
     print(f'exported to {VOLUME_NAME}:export/{name}.onnx')
 
