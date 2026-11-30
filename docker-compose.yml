@@ -4,10 +4,16 @@ services:
     build:
       context: .
       args:
-        # ONNX file exported with: python -m serving.export_onnx <run_dir> model.onnx
-        - HOST_MODEL_PATH=model.onnx
+        # ONNX files exported with: python -m serving.export_onnx <run_dir> model.onnx [--network-only]
+        # Both are files in this directory. Name them in a `.env` file next to this one:
+        #     STRNADI_MODEL=strnadi_tags_190k_network.onnx
+        #     STRNADI_DETECTOR=strnadi_detector_8k_network.onnx     (optional: the detector gate)
+        - HOST_MODEL_PATH=${STRNADI_MODEL:-model.onnx}
+        - HOST_DETECTOR_PATH=${STRNADI_DETECTOR:-}
 
     environment:
+      # set only when a detector was named: the classifier then sees just the windows it flags
+      - DETECTOR_PATH=${STRNADI_DETECTOR:+/app/detector.onnx}
       - MIN_CONFIDENCE_PERCENT=60
       - MIN_REPRESENTANT_CONFIDENCE_PERCENT=65
       - MODEL_LABELS=BC,BE,BhBl,BlBh,None,Unfinished,XB

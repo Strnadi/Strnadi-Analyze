@@ -92,6 +92,12 @@ python -m tests.check_tflite <run_dir> model_tflite/*.tflite   # the same parity
 docker compose up --build                             # service on :8000 (POST /classify)
 ```
 
+Deploying the service: the image takes its models from ONNX files in the repository directory
+(they are not in git). Name them in a `.env` file next to `docker-compose.yml`
+(`STRNADI_MODEL=...`, and optionally `STRNADI_DETECTOR=...` for the detector gate), then run
+`./update-scr.sh`, which pulls, rebuilds and restarts the container. `GET /health` answers once
+the model is loaded.
+
 The scripts are also plain notebooks: open one in VS Code / PyCharm / Jupytext with the repository
 root as working directory and run it cell by cell. A finished fold is skipped when the script is run
 again, and an interrupted fold resumes from its last epoch.

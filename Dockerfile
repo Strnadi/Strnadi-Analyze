@@ -12,8 +12,18 @@ COPY ./serving ./serving
 COPY ./processing/__init__.py ./processing/segment.py ./processing/audio_repair.py ./processing/
 
 # export a trained run first:  python -m serving.export_onnx <run_dir> model.onnx
+# (with --network-only the service computes the STFT once per scan: same answers, faster)
 ARG HOST_MODEL_PATH=model.onnx
 ENV MODEL_PATH=/app/model.onnx
 COPY ${HOST_MODEL_PATH} ${MODEL_PATH}
+
+# optional: a small song detector as a gate in front of the classifier. It is used only when the
+# container is started with DETECTOR_PATH=/app/detector.onnx; without the build argument the
+# classifier is copied a second time under that name and never read.
+ARG HOST_DETECTOR_PATH=
+COPY ${HOST_DETECTOR_PATH:-${HOST_MODEL_PATH}} /app/detector.onnx
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"
 
 ENTRYPOINT ["uvicorn", "runner:app", "--host", "0.0.0.0", "--port", "8000"]
