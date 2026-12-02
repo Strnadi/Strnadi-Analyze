@@ -19,3 +19,6 @@ umap-learn
 #   tensorflow-cpu + kagglehub   processing/extract_foundation_emb.py (frozen Perch 2.0 embeddings, TF SavedModel)
 #   ai-edge-litert               processing/run_birdnet_corpus.py, jcu_pipeline.py (BirdNET 2.4), evaluation of the old .tflite model, tests/check_tflite.py
 #   onnx2tf + tensorflow         serving/export_tflite.py (a separate environment is fine: it imports nothing else)
+#   transformers                 model/pretrained_audio_temporal.py: AST, Bird-MAE, ConvNeXt-BirdSet, AudioProtoPNet, Dasheng (+ einops), EAT
+#   avex                         model/pretrained_audio_temporal.py: BEATs (esp-aves2-sl-beats-all); needs Python >= 3.11; with the PyTorch CPU index, uv needs --index-strategy unsafe-best-match
+#   torchaudio                   model/pretrained_audio_temporal.py: BirdAVES; tests/check_pretrained_audio.py (reference preprocessing)

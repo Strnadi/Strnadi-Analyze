@@ -24,7 +24,13 @@ EXPERIMENT_DIR = os.path.join(
 )
 
 #: Text in a script that means "building this model needs a download or external code".
-NEEDS_EXTERNAL = ('pretrained=True', 'precomputed=False', 'EfficientATTemporal', 'TimmTemporal(')
+NEEDS_EXTERNAL = (
+    'pretrained=True',
+    'precomputed=False',
+    'EfficientATTemporal',
+    'TimmTemporal(',
+    'PretrainedAudioTemporal(',  # every encoder is a download (tests/check_pretrained_audio.py)
+)
 #: Models that load pretrained weights by default.
 PRETRAINED_BY_DEFAULT = ('DenseNet121AttnPool()', 'MobileNetV3Delta()')
 
