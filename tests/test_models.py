@@ -170,6 +170,145 @@ def test_decode_elements():
     )
 
 
+def _all_gradients_finite(model):
+    gradients = [parameter.grad for parameter in model.parameters() if parameter.grad is not None]
+    return len(gradients) > 0 and all(torch.isfinite(gradient).all() for gradient in gradients)
+
+
+def test_ending_patch_transformer():
+    from model.ending_patch_transformer import EndingPatchTransformer
+
+    model = EndingPatchTransformer().train()
+    out = model(WAVE)
+    assert out['logits'].shape == (2, 7) and out['log_dialect'].shape == (2, 5)
+    assert out['zoom_att'].shape == (2, 180) and out['zoom_start'].shape == (2,)
+    assert out['frames'].shape == (2, 128, 100) and out['emb'].shape == (2, 128)
+    (out['logits'][:, 0].sum() + out['frame_logits'].sum()).backward()
+    assert _all_gradients_finite(model)
+    # the transformer is in the path of the decision: every block gets a gradient
+    assert all(block.mlp[0].weight.grad.abs().sum() > 0 for block in model.blocks)
+    print(f'{"ending_patch_transformer":24s} {count_params(model) / 1e6:6.2f} M params')
+
+
+def test_relational_head():
+    from layers.factorized_head import FactorizedHead
+    from layers.relational_dialect_head import RelationalDialectHead, compose_factorized
+    from model.strnadnet_relational import RelationalStrnadNet
+
+    # the composition is that of the factorised head
+    head = FactorizedHead(32)
+    embedding = torch.randn(5, 32)
+    factors = head.lin(embedding)
+    composed = compose_factorized(factors[:, 0], factors[:, 1], factors[:, 2:])
+    reference = head(embedding)
+    assert all(torch.equal(composed[name], reference[name]) for name in reference)
+
+    # the second pool looks before the first: put the first on frame 60 and give the second
+    # the same score everywhere, so that only the mask decides where it looks
+    relation = RelationalDialectHead(8).eval()
+    with torch.no_grad():
+        relation.last_score.weight.zero_()
+        relation.last_score.weight[0, 0] = 1.0
+        relation.previous_score.weight.zero_()
+        context = torch.zeros(1, 8, 100)
+        context[0, 0, 60] = 50.0
+        out = relation(torch.randn(1, 8, 100), context)
+    assert out['att_last'][0, 60] > 0.99
+    assert out['att_previous'][0, 60:].sum() < 0.01 and out['att_previous'][0, :57].sum() > 0.95
+
+    model = RelationalStrnadNet().train()
+    out = model(WAVE)
+    assert out['logits'].shape == (2, 7) and out['log_dialect'].shape == (2, 5)
+    assert out['log_song'].shape == (2,) and out['log_complete'].shape == (2,)
+    assert out['att_last'].shape == (2, 100) and out['att_previous'].shape == (2, 100)
+    assert torch.allclose(out['logits'].exp().sum(1), torch.ones(2), atol=1e-5)
+    assert torch.allclose(out['att_previous'].sum(1), torch.ones(2), atol=1e-5)
+    (out['logits'][:, 0].sum() + out['frame_logits'].sum()).backward()
+    assert _all_gradients_finite(model)
+    # the first pool is trained through the position of the second one's mask as well
+    assert model.relation.last_score.weight.grad.abs().sum() > 0
+    model.eval()
+    with torch.no_grad():
+        spectrogram = model.frontend(WAVE)
+        assert torch.allclose(model(spectrogram)['logits'], model(WAVE)['logits'], atol=1e-4)
+    print(f'{"strnadnet_relational":24s} {count_params(model) / 1e6:6.2f} M params')
+
+
+def _settle_batchnorm(model):
+    """Give a fresh model's BatchNorm layers the statistics of one batch of noise.
+
+    Untrained running statistics (mean 0, variance 1) let the activations of an evaluation-mode
+    network shrink to ~1e-4, and "unchanged to 1e-5" would then be true of anything.
+    """
+    for module in model.modules():
+        if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
+            module.momentum = 1.0
+    model.train()
+    with torch.no_grad():
+        model(torch.randn(4, 128000) * 0.1)
+    return model.eval()
+
+
+def test_causal_model_ignores_the_future():
+    """Change the waveform from sample t0 on: no output frame that ends before
+    t0 - look-ahead may change. The look-ahead of `CausalStrnadNet` is 0 samples."""
+    from model.strnadnet_causal import CausalStrnadNet
+
+    model = CausalStrnadNet()
+    out = model.train()(WAVE)
+    assert out['running_logits'].shape == (2, 7, 100) and out['logits'].shape == (2, 7)
+    assert torch.equal(out['logits'], out['running_logits'][:, :, -1])
+    (out['logits'][:, 0].sum() + out['frame_logits'].sum()).backward()
+    assert _all_gradients_finite(model)
+
+    _settle_batchnorm(model)
+    frame, lookahead = model.samples_per_frame, model.lookahead_samples
+    assert frame == 1280 and lookahead == 0
+    per_frame_outputs = ('running_logits', 'frames', 'frame_logits')
+
+    def largest_change_per_frame(network, start):
+        """(T,) largest absolute change of each output frame when the audio changes from `start`."""
+        changed_wave = WAVE.clone()
+        changed_wave[:, start:] = torch.randn(2, WAVE.shape[1] - start) * 0.1
+        reference, changed = network(WAVE), network(changed_wave)
+        change = torch.zeros(reference['frames'].shape[-1])
+        for name in per_frame_outputs:
+            difference = (changed[name] - reference[name]).abs()
+            while difference.dim() > 1:
+                difference = difference.amax(0)
+            change = torch.maximum(change, difference)
+        return change
+
+    with torch.no_grad():
+        assert model(WAVE)['frames'].abs().mean() > 0.05  # activations of ordinary size
+        measured_lookahead = 0
+        for start in (1280, 5000, 40000, 64123, 100000, 126720):
+            change = largest_change_per_frame(model, start)
+            unaffected = (start - lookahead) // frame  # frames that end at or before start
+            assert change[:unaffected].max() < 1e-5, (start, float(change[:unaffected].max()))
+            assert change[unaffected:].max() > 1e-2, start  # and the later ones do change
+            first_changed = int((change > 1e-5).nonzero()[0])
+            measured_lookahead = max(measured_lookahead, start + 1 - (first_changed + 1) * frame)
+        assert measured_lookahead <= 0, measured_lookahead
+
+        # the test can fail: with the median of the whole window put back, early frames change
+        leaky = _settle_batchnorm(CausalStrnadNet(frontend=dict(norm='median')))
+        assert largest_change_per_frame(leaky, 64000)[:40].max() > 1e-3
+
+        # the last frame of the running pooling is the ordinary attentive pooling of the window
+        from layers.attentive_stats_pool import AttentiveStatsPool
+        from layers.running_attentive_stats_pool import RunningAttentiveStatsPool
+
+        running, whole = RunningAttentiveStatsPool(16), AttentiveStatsPool(16)
+        whole.load_state_dict(running.state_dict())
+        series = torch.randn(2, 16, 50)
+        assert torch.allclose(running(series)[0][:, :, -1], whole(series)[0], atol=1e-4)
+        assert torch.allclose(running(series)[1], whole(series)[1], atol=1e-6)
+    print(
+        f'{"strnadnet_causal":24s} {count_params(model) / 1e6:6.2f} M params, look-ahead 0 samples'
+    )
+
+
 if __name__ == '__main__':
     torch.set_num_threads(1)
     for k, f in list(globals().items()):

@@ -74,6 +74,11 @@ class TrainSettings:
     #: epochs (0 = always train all epochs). The kept checkpoint is the same either way, as long as
     #: the minimum does not come later than the patience allows; it saves compute.
     early_stopping_patience: int = 0
+    #: Epochs before this one neither set the kept checkpoint nor count towards early stopping.
+    #: For trainings whose model is not yet the final one early on (sparse training while the
+    #: share of zeros is still growing, `layers/compressed_weight.py`): their validation score
+    #: says nothing about the model that will be shipped.
+    checkpoint_from_epoch: int = 0
     samples_per_epoch: int = 4096
     batch_size: int = 48
     learning_rate: float = 2e-3
@@ -134,6 +139,18 @@ class TrainSettings:
     unlabelled_batch_ratio: float = 1.0
     fixmatch_min_threshold: float = 0.5
 
+    #: Mean-teacher consistency (`losses/mean_teacher.py`): the student is pulled towards what
+    #: the EMA copy of its own weights predicts, by the mean squared error between the class
+    #: probabilities and between the per-frame outputs. It is applied to the songs of
+    #: `unlabelled_table` (teacher: weak view, student: strong view). 0 = off. With an unlabelled
+    #: table FixMatch stays on next to it unless `fixmatch_weight=0`.
+    mean_teacher_weight: float = 0.0
+    #: The weight rises from ~0 to its value over this many epochs (0 = full weight at once).
+    mean_teacher_rampup_epochs: float = 5.0
+    #: Also apply it to every row of the training batch (teacher: the same augmented audio,
+    #: without spectrogram augmentation and dropout). Works without an unlabelled table.
+    mean_teacher_all_rows: bool = False
+
     #: Embedding distillation. 'cache' = cached Perch embeddings of the clean clip;
     #: 'online' = a trained run (`teacher_run`) applied to the same augmented audio.
     distill_weight: float = 0.0
@@ -146,12 +163,24 @@ class TrainSettings:
     bag_loss_weight: float = 0.0
     frame_loss_weight: float = 0.0
     element_loss_weight: float = 0.0
+    #: Weight of the set-prediction loss on song elements (`losses/element_set.py`), for models
+    #: that return `set_logits` and `set_boxes` (`model/strnadnet_element_set.py`). Rows without
+    #: an `elements` column, and treble-cut rows, contribute nothing.
+    element_set_loss_weight: float = 0.0
+    #: Weight of the "no element" class in that loss: most slots of a window describe nothing.
+    element_set_no_element_weight: float = 0.1
     measurement_loss_weight: float = 0.0
     #: Weight of the CTC loss on element sequences (models built with `element_tokens`).
     sequence_loss_weight: float = 0.0
     #: Weight of the loss that pulls the embedding of hand-labelled clips towards fixed class
     #: directions, the same in every training (`losses/fixed_prototypes.py`).
     prototype_loss_weight: float = 0.0
+    #: Weight of the same loss with LEARNED class places that are only kept apart
+    #: (`losses/learned_places.py`), for models that return `places`
+    #: (`model/strnadnet_places.py`).
+    learned_places_weight: float = 0.0
+    #: Largest cosine allowed between two class places (0.5: at least 60 degrees apart).
+    learned_places_closest: float = 0.5
     #: The element table of the CTC loss: 'relative' (the second whistle of BhBl / BlBh is `L` or
     #: `H`, lower or higher than the `B` before) or 'direct' (the whistles are `Bh` and `Bl`);
     #: `losses.element_ctc.GRAMMARS`.

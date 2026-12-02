@@ -10,7 +10,8 @@ A table row is one window of one cached recording:
     source           'ncs', 'vizina', 'jcu', ...
     w, sw            loss weight, sampling weight
     song_t0, song_t1 where the song is in the file (for per-frame song-activity targets)
-    elements         JSON [[name, start_s, end_s], ...] (for per-frame element tags)
+    elements         JSON [[name, start_s, end_s], ...] (for per-frame element tags and the
+                     element set; an optional fourth value is the element's frequency in Hz)
     m_<name>         expert measurements of the song ending (for the measurement head)
 """
 
@@ -37,6 +38,9 @@ HARD_LABEL, CANDIDATE_SET, SOFT_LABEL = 0, 1, 2
 TOKEN_FRAME_SECONDS = 0.04
 #: CTC tokens tend to fire as an element ends: a token may come this long after its span.
 TOKEN_LATE_SECONDS = 0.15
+
+#: The set loss (losses/element_set.py) is given at most this many elements per window.
+MAX_SET_ELEMENTS = 8
 
 
 def token_frame_mask(row, window_start, window_seconds):
@@ -195,7 +199,8 @@ class ClipDataset(torch.utils.data.Dataset):
     """Rows of a table as training / evaluation examples.
 
     Each example is a dict with `wave`, `target`, `kind`, `w` and, where the table and the settings
-    provide them, `frames`, `elements`, `measure`, `teacher_emb`, `teacher_mask`.
+    provide them, `frames`, `elements`, `spans`, `spans_known`, `measure`, `teacher_emb`,
+    `teacher_mask`.
     """
 
     def __init__(self, table, settings, train, augment=None, teacher_store=None, input_store=None):
@@ -260,6 +265,11 @@ class ClipDataset(torch.utils.data.Dataset):
             if treble_was_cut:
                 tags[:] = -1  # the cut may have removed elements the spans still name
             example['elements'] = torch.from_numpy(tags)
+        if settings.element_set_loss_weight > 0:
+            spans, spans_known = self._element_spans(row, window_start)
+            example['spans'] = torch.from_numpy(spans)
+            # the cut may have removed elements the spans still name
+            example['spans_known'] = spans_known and not treble_was_cut
         if settings.measurement_loss_weight > 0:
             measurements = [float(row.get(f'm_{name}', np.nan)) for name in MEASUREMENTS]
             if treble_was_cut:
@@ -318,12 +328,49 @@ class ClipDataset(torch.utils.data.Dataset):
             return np.full(n_frames, -1, np.int64)
 
         tags = np.zeros(n_frames, np.int64)
-        for name, start_s, end_s in json.loads(spans):
+        for name, start_s, end_s, *_ in json.loads(spans):
             first_frame = max(0, int((start_s - window_start) * FRAME_RATE))
             last_frame = int(np.ceil((end_s - window_start) * FRAME_RATE))
             last_frame = max(0, min(n_frames, last_frame))
             tags[first_frame:last_frame] = FRAME_TAGS.index(name)
         return tags
+
+    def _element_spans(self, row, window_start):
+        """The elements of the window as a list, for the set loss: (spans, known).
+
+        `spans` is (MAX_SET_ELEMENTS, 4): one row per element in the order they sound, with its
+        tag index (`FRAME_TAGS`), start and end as fractions of the window, and its frequency as
+        a fraction of the Nyquist frequency (NaN: the table gives none). Unused rows have tag -1.
+        `known` is False for rows without an `elements` column: the loss ignores them.
+
+        The spans are placed like the per-frame tags (`_element_tags`): shifted by the start of
+        the window and cut at its edges. An element with less than one target frame inside the
+        window is left out. Like the tags, they do not follow the small speed change of the
+        waveform augmentation (`speed_jitter`: at 2 %, at most 80 ms at the end of the window).
+        """
+        from losses.element_ctc import FRAME_TAGS
+
+        spans = np.full((MAX_SET_ELEMENTS, 4), -1.0, np.float32)
+        spans[:, 3] = np.nan
+        listed = row.get('elements', None)
+        if not isinstance(listed, str) or not listed:
+            return spans, False
+
+        window_seconds = self.settings.window_seconds
+        inside = []
+        for name, start_s, end_s, *frequency_hz in json.loads(listed):
+            start = max(0.0, start_s - window_start)
+            end = min(window_seconds, end_s - window_start)
+            if end - start < 1 / FRAME_RATE:
+                continue
+            has_frequency = bool(frequency_hz) and frequency_hz[0] is not None
+            frequency = frequency_hz[0] / (SR / 2) if has_frequency else np.nan
+            tag = FRAME_TAGS.index(name)
+            inside.append((tag, start / window_seconds, end / window_seconds, frequency))
+        inside = sorted(inside, key=lambda element: element[1])[:MAX_SET_ELEMENTS]
+        if inside:
+            spans[: len(inside)] = np.array(inside, np.float32)
+        return spans, True
 
 
 class UnlabeledDataset(torch.utils.data.Dataset):

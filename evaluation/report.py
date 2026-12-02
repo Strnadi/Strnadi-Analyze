@@ -262,8 +262,13 @@ def plot_learning_curves(run, axes=None):
 
     log_files = sorted(glob.glob(f'{WS}/runs/{effective_run_name(run)}/fold*/log.json'))
     for path in log_files:
-        with open(path) as file:
-            log = json.load(file)
+        try:
+            with open(path) as file:
+                log = json.load(file)
+        except json.JSONDecodeError:
+            continue  # a fold that is training right now (in another process) is mid-write
+        if not log:
+            continue
         fold = os.path.basename(os.path.dirname(path))
         epochs = [entry['ep'] for entry in log]
 

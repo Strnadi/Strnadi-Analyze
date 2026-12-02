@@ -26,6 +26,7 @@ from model.ending_zoom import EndingZoomNet  # noqa: E402
 from model.perch_mlp import PerchMLP  # noqa: E402
 from model.perch_temporal import PerchTemporal  # noqa: E402
 from model.strnadnet import StrnadNet  # noqa: E402
+from model.strnadnet_element_set import ElementSetStrnadNet  # noqa: E402
 from model.strnadnet_measure import MeasurementStrnadNet  # noqa: E402
 from training.checkpoint import load_model  # noqa: E402
 from training.fit import FoldTraining, cross_validate  # noqa: E402
@@ -222,6 +223,55 @@ def test_trainer_all_paths():
         ),
         tiny_settings(),
     )
+    # DETR-style set of elements: Hungarian matching against the rows' spans
+    train_and_check(
+        'element_set',
+        lambda: ElementSetStrnadNet(head='factorized', decoder_dim=16, decoder_heads=2, **TINY),
+        tiny_settings(
+            extra_tables={'data/weak.csv': 0.4},
+            element_set_loss_weight=1.0,
+            treble_cut_probability=0.25,
+        ),
+    )
+    # mean teacher on the unlabelled songs (clip, song-activity and element-tag consistency),
+    # next to the strong frame loss and the weak clip labels; FixMatch off
+    train_and_check(
+        'mean_teacher',
+        lambda: StrnadNet(head='factorized', element_frames=True, **TINY),
+        tiny_settings(
+            extra_tables={'data/weak.csv': 0.4},
+            unlabelled_table='data/unl.csv',
+            fixmatch_weight=0.0,
+            mean_teacher_weight=2.0,
+            mean_teacher_rampup_epochs=1,
+            frame_loss_weight=1.0,
+            element_loss_weight=1.0,
+        ),
+    )
+    # mean teacher on every training row as well, with FixMatch left on
+    train_and_check(
+        'mean_teacher_all_rows',
+        lambda: StrnadNet(**TINY),
+        tiny_settings(
+            unlabelled_table='data/unl.csv', mean_teacher_weight=1.0, mean_teacher_all_rows=True
+        ),
+    )
+    train_and_check(
+        'mean_teacher_without_unlabelled_table',
+        lambda: StrnadNet(**TINY),
+        tiny_settings(mean_teacher_weight=1.0, mean_teacher_all_rows=True),
+    )
+    try:
+        FoldTraining(
+            'mean_teacher_nothing_to_teach',
+            lambda: StrnadNet(**TINY),
+            tiny_settings(mean_teacher_weight=1.0),
+            fold=0,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('mean_teacher_weight without rows for the teacher must be refused')
 
 
 def test_checkpoint_rebuilds_the_model():
@@ -296,6 +346,194 @@ def test_losses():
 
     all_unknown = torch.full((2, 200), -1.0)
     assert frame_bce(torch.randn(2, 100), all_unknown) == 0
+
+
+def _set_targets():
+    """Three rows for the set loss: three elements, two elements, and a row without spans."""
+    from losses.element_ctc import FRAME_TAGS
+
+    targets = torch.full((3, 8, 4), -1.0)
+    targets[:, :, 3] = float('nan')
+    elements = [
+        [('phrase', 0.10, 0.55), ('B', 0.58, 0.68), ('C', 0.72, 0.85)],
+        [('phrase', 0.30, 0.80), ('X', 0.82, 0.86)],
+    ]
+    for row, listed in enumerate(elements):
+        for index, (name, start, end) in enumerate(listed):
+            targets[row, index, :3] = torch.tensor([FRAME_TAGS.index(name), start, end])
+    return targets, torch.tensor([True, True, False])
+
+
+def test_element_set_loss():
+    from losses.element_ctc import FRAME_TAGS
+    from losses.element_set import (
+        NO_ELEMENT,
+        boxes_to_spans,
+        decode_element_set,
+        element_set_loss,
+        match_elements,
+    )
+
+    generator = torch.Generator().manual_seed(0)
+    targets, known = _set_targets()
+    n_rows, n_slots, n_tags = 3, 8, len(FRAME_TAGS)
+
+    # (a) A prediction that equals the targets, its elements in arbitrary slots: the loss is 0,
+    #     and the matching finds, for every slot, the element that was put there.
+    logits = torch.full((n_rows, n_slots, n_tags), -20.0)
+    boxes = torch.rand(n_rows, n_slots, 2, generator=generator) * 0.5 + 0.1
+    slot_of_element = {}
+    for row in range(n_rows):
+        order = torch.randperm(n_slots, generator=generator).tolist()
+        tags = torch.full((n_slots,), NO_ELEMENT)
+        for index in range(int((targets[row, :, 0] >= 0).sum())):
+            tag, start, end = targets[row, index, :3].tolist()
+            tags[order[index]] = int(tag)
+            boxes[row, order[index]] = torch.tensor([(start + end) / 2, end - start])
+            slot_of_element[row, index] = order[index]
+        logits[row, torch.arange(n_slots), tags] = 20.0
+    perfect = {'set_logits': logits, 'set_boxes': boxes}
+    assert element_set_loss(perfect, targets, known) < 1e-5
+    for row in range(2):
+        n_elements = int((targets[row, :, 0] >= 0).sum())
+        slots, chosen = match_elements(
+            logits[row],
+            boxes_to_spans(boxes[row]),
+            targets[row, :n_elements, 0].long(),
+            targets[row, :n_elements, 1:3],
+        )
+        assert len(slots) == n_elements
+        for slot, element in zip(slots.tolist(), chosen.tolist()):
+            assert slot_of_element[row, element] == slot
+    # ... and it decodes to the targets, in the order they sound
+    decoded = decode_element_set(logits, boxes, window_seconds=4.0)
+    assert [name for name, _, _ in decoded[0]] == ['phrase', 'B', 'C']
+    assert abs(decoded[0][1][1] - 0.58 * 4) < 1e-4 and abs(decoded[0][1][2] - 0.68 * 4) < 1e-4
+    assert [name for name, _, _ in decoded[1]] == ['phrase', 'X']
+
+    # (b) The order of the slots does not matter (here with the earlier decoder layer as well).
+    random = {
+        'set_logits': torch.randn(n_rows, n_slots, n_tags, generator=generator),
+        'set_boxes': torch.rand(n_rows, n_slots, 2, generator=generator),
+        'set_aux_logits': torch.randn(n_rows, 1, n_slots, n_tags, generator=generator),
+        'set_aux_boxes': torch.rand(n_rows, 1, n_slots, 2, generator=generator),
+    }
+    order = torch.randperm(n_slots, generator=generator)
+    permuted = {
+        name: value[:, order] if 'aux' not in name else value[:, :, order]
+        for name, value in random.items()
+    }
+    loss = element_set_loss(random, targets, known)
+    assert loss > 0.5
+    assert abs(loss - element_set_loss(permuted, targets, known)) < 1e-5
+
+    # (c) Rows without spans add nothing: alone they give exactly 0, and next to known rows the
+    #     loss is that of the known rows.
+    nothing_known = element_set_loss(random, targets, torch.zeros(3, dtype=torch.bool))
+    assert nothing_known == 0 and torch.isfinite(nothing_known)
+    known_rows_only = {name: value[:2] for name, value in random.items()}
+    assert abs(loss - element_set_loss(known_rows_only, targets[:2], known[:2])) < 1e-6
+    # a known row with no element at all trains every slot on "no element"
+    empty = torch.full((1, 8, 4), -1.0)
+    one_row = {name: value[:1] for name, value in random.items()}
+    assert torch.isfinite(element_set_loss(one_row, empty, torch.tensor([True])))
+
+    # (d) Gradients are finite, with and without known rows, and with a frequency output.
+    for known_rows in (known, torch.zeros(3, dtype=torch.bool)):
+        leaves = {name: value.clone().requires_grad_() for name, value in random.items()}
+        leaves['set_frequency'] = torch.rand(n_rows, n_slots, generator=generator).requires_grad_()
+        with_frequency = targets.clone()
+        with_frequency[0, 1, 3] = 0.3
+        total = element_set_loss(leaves, with_frequency, known_rows) + leaves['set_logits'].mean()
+        total.backward()
+        assert torch.isfinite(total)
+        gradients = [leaf.grad for leaf in leaves.values() if leaf.grad is not None]
+        assert len(gradients) >= 4 and all(torch.isfinite(g).all() for g in gradients)
+        if not known_rows.any():
+            assert leaves['set_boxes'].grad.abs().sum() == 0
+        else:
+            assert leaves['set_frequency'].grad.abs().sum() > 0
+            assert leaves['set_boxes'].grad[2].abs().sum() == 0  # the row without spans
+
+    # The loss can be minimised: free slots fitted to the targets decode to the targets.
+    free_logits = torch.zeros(n_rows, n_slots, n_tags, requires_grad=True)
+    free_boxes = torch.zeros(n_rows, n_slots, 2, requires_grad=True)
+    optimizer = torch.optim.Adam([free_logits, free_boxes], lr=0.1)
+    for _ in range(150):
+        fitted = {'set_logits': free_logits, 'set_boxes': torch.sigmoid(free_boxes)}
+        optimizer.zero_grad()
+        element_set_loss(fitted, targets, known).backward()
+        optimizer.step()
+    decoded = decode_element_set(free_logits.detach(), torch.sigmoid(free_boxes).detach(), 4.0)
+    assert [name for name, _, _ in decoded[0]] == ['phrase', 'B', 'C'], decoded[0]
+    assert [name for name, _, _ in decoded[1]] == ['phrase', 'X'], decoded[1]
+    for (_, start, end), (_, true_start, true_end, _) in zip(decoded[0], targets[0].tolist()):
+        assert abs(start - 4 * true_start) < 0.1 and abs(end - 4 * true_end) < 0.1
+
+
+def test_element_spans_follow_the_window():
+    """The span list of a row is placed like its per-frame tags, and cut at the window's edges."""
+    from losses.element_ctc import FRAME_TAGS
+    from training.data import ClipDataset
+
+    table = pd.read_csv(f'{_WORKSPACE}/data/orig_index.csv', keep_default_na=False)
+    settings = tiny_settings(element_set_loss_weight=1.0, element_loss_weight=1.0)
+    dataset = ClipDataset(table, settings, train=True)
+    np.random.seed(0)
+    for index in range(8):
+        example = dataset[index]
+        assert example['spans_known'] is True and example['spans'].shape == (8, 4)
+        tags = example['elements'].numpy()
+        elements = example['spans'][example['spans'][:, 0] >= 0]
+        assert [FRAME_TAGS[int(tag)] for tag in elements[:, 0]] == ['phrase', 'B']
+        for tag, start, end, _ in elements.tolist():
+            # 200 target frames per window: the frames inside the span carry the element's tag
+            inside = tags[int(np.ceil(start * 200)) : int(end * 200)]
+            assert len(inside) > 10 and (inside == int(tag)).all()
+            assert abs((tags == int(tag)).sum() - (end - start) * 200) <= 2
+
+    # the row's elements: phrase from 0.6 to 2.2 s and B from 2.3 to 2.7 s after `t0`
+    row = table.iloc[0]
+    # the window ends inside the B: its span is cut at the edge
+    spans, is_known = dataset._element_spans(row, window_start=row.t0 - 1.5)
+    assert is_known and (spans[:, 0] >= 0).sum() == 2
+    assert abs(spans[1, 1] - 3.8 / 4) < 1e-5 and spans[1, 2] == 1.0
+    # the window starts inside the phrase
+    spans, is_known = dataset._element_spans(row, window_start=row.t0 + 1.0)
+    assert spans[0, 1] == 0.0 and abs(spans[0, 2] - 1.2 / 4) < 1e-5
+    assert abs(spans[1, 1] - 1.3 / 4) < 1e-5 and abs(spans[1, 2] - 1.7 / 4) < 1e-5
+    # only 10 ms of the B are inside the window: it is left out
+    spans, is_known = dataset._element_spans(row, window_start=row.t0 - 1.69)
+    assert is_known and (spans[:, 0] >= 0).sum() == 1
+    # a row without an `elements` column is unknown, not empty
+    spans, is_known = dataset._element_spans(row.drop('elements'), window_start=row.t0)
+    assert not is_known and (spans[:, 0] == -1).all()
+
+
+def test_mean_teacher_loss():
+    from losses.mean_teacher import consistency_loss, rampup
+
+    assert rampup(0, 100) < 0.01 and rampup(100, 100) == 1.0 and rampup(500, 100) == 1.0
+    assert rampup(0, 0) == 1.0 and rampup(25, 100) < rampup(50, 100) < rampup(75, 100)
+
+    def outputs():
+        return {
+            'logits': torch.randn(4, 7, requires_grad=True),
+            'frame_logits': torch.randn(4, 100, requires_grad=True),
+            'element_logits': torch.randn(4, 10, 100, requires_grad=True),
+        }
+
+    student, teacher = outputs(), outputs()
+    assert consistency_loss(student, student) == 0
+    loss = consistency_loss(student, teacher)
+    loss.backward()
+    assert loss > 0
+    # the student is pulled towards the teacher, never the other way round
+    assert all(value.grad.abs().sum() > 0 for value in student.values())
+    assert all(value.grad is None for value in teacher.values())
+    # a model without per-frame outputs: the class probabilities alone
+    clip_only = consistency_loss({'logits': student['logits']}, {'logits': teacher['logits']})
+    assert 0 < clip_only < loss
 
 
 def test_augmentations():

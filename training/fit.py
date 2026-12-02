@@ -44,13 +44,16 @@ from layers.spec_augment import SpecAugment
 from losses.bag_complete import bag_complete_nll
 from losses.distill_cosine import distill_cosine
 from losses.element_ctc import GRAMMARS, class_log_likelihoods, element_ctc_loss
+from losses.element_set import element_set_loss
 from losses.factorized_weak import factorized_weak_loss
 from losses.fixmatch import FreeMatch
 from losses.generalized_cross_entropy import generalized_cross_entropy
 from losses.frame_bce import frame_bce
 from losses.fixed_prototypes import prototype_loss
+from losses.learned_places import learned_place_loss
 from losses.frame_ce import frame_ce
 from losses.margin import cosface_margin
+from losses.mean_teacher import consistency_loss, rampup
 from losses.measurement import measurement_loss
 from losses.partial_label import partial_label_nll
 from losses.soft_cross_entropy import soft_cross_entropy
@@ -481,6 +484,12 @@ class FoldTraining:
         if self.unlabelled_batches is not None:
             self.fixmatch = FreeMatch(len(CLASSES), settings.fixmatch_min_threshold)
 
+        has_rows_for_teacher = self.unlabelled_batches is not None or settings.mean_teacher_all_rows
+        if settings.mean_teacher_weight > 0 and not has_rows_for_teacher:
+            raise ValueError(
+                'mean_teacher_weight > 0 needs an unlabelled_table or mean_teacher_all_rows'
+            )
+
     def _example_input(self):
         if self.settings.inputs == 'wave':
             return torch.zeros(2, self.settings.window_samples, device=self.device)
@@ -499,6 +508,17 @@ class FoldTraining:
         self.trainable_parameters = [
             parameter for group in self.optimizer.param_groups for parameter in group['params']
         ]
+        if hasattr(self.model, 'after_optimizer_step'):
+            # models that change themselves on a schedule (sparse training: which weights are
+            # zero) are told after every optimiser step how far the run is
+            progress = {'step': 0}
+            total_steps = settings.epochs * steps_per_epoch
+
+            def tell_model(*_):
+                progress['step'] += 1
+                self.model.after_optimizer_step(progress['step'], total_steps)
+
+            self.optimizer.register_step_post_hook(tell_model)
 
         self.keeper = CheckpointKeeper(settings.checkpoint_rule, settings.epochs)
         self.log = []
@@ -516,7 +536,8 @@ class FoldTraining:
 
             weights = self._ema_weights_on_cpu()
             inner_score, inner_loss = self._validate(entry)
-            improved = self.keeper.update(epoch, weights, inner_score, inner_loss)
+            counted = epoch >= settings.checkpoint_from_epoch
+            improved = counted and self.keeper.update(epoch, weights, inner_score, inner_loss)
             if improved:
                 # Best practice: keep a checkpoint only when the validation loss is a new minimum.
                 save_model(
@@ -537,7 +558,8 @@ class FoldTraining:
             self._save_resume_point(epoch)
 
             patience = settings.early_stopping_patience
-            epochs_since_best = epoch - self.keeper.best_loss[1]
+            last_best = max(self.keeper.best_loss[1], settings.checkpoint_from_epoch - 1)
+            epochs_since_best = epoch - last_best
             if patience > 0 and inner_loss is not None and epochs_since_best >= patience:
                 print(f'{self.fold} early stop: no new validation minimum for {patience} epochs')
                 self.board.add_text('early_stopping', f'stopped after epoch {epoch}')
@@ -670,6 +692,19 @@ class FoldTraining:
                 outputs['emb'], batch['target'], batch['kind'] == HARD_LABEL
             )
             loss = loss + settings.prototype_loss_weight * embedding_loss
+        if settings.learned_places_weight > 0 and 'places' in outputs:
+            previous = getattr(self.model, 'previous_places', None)
+            if previous is not None and torch.isnan(previous).all():
+                previous = None
+            place_loss = learned_place_loss(
+                outputs['emb'],
+                outputs['places'],
+                batch['target'],
+                batch['kind'] == HARD_LABEL,
+                closest=settings.learned_places_closest,
+                previous=previous,
+            )
+            loss = loss + settings.learned_places_weight * place_loss
 
         # --- per-frame auxiliary targets
         if settings.frame_loss_weight > 0 and outputs.get('frame_logits') is not None:
@@ -678,6 +713,14 @@ class FoldTraining:
         if settings.element_loss_weight > 0 and 'element_logits' in outputs:
             element_loss = frame_ce(outputs['element_logits'], batch['elements'])
             loss = loss + settings.element_loss_weight * element_loss
+        if settings.element_set_loss_weight > 0 and 'set_logits' in outputs:
+            set_loss = element_set_loss(
+                outputs,
+                batch['spans'],
+                batch['spans_known'],
+                no_element_weight=settings.element_set_no_element_weight,
+            )
+            loss = loss + settings.element_set_loss_weight * set_loss
         if settings.measurement_loss_weight > 0 and 'measurements' in outputs:
             measure_loss = measurement_loss(outputs['measurements'], batch['measure'])
             loss = loss + settings.measurement_loss_weight * measure_loss
@@ -724,7 +767,9 @@ class FoldTraining:
             )
 
         # --- unlabelled songs and recording-level bags
-        if self.unlabelled_batches is not None:
+        if settings.mean_teacher_weight > 0:
+            loss = loss + self._mean_teacher_loss(outputs, waveforms)
+        elif self.unlabelled_batches is not None:
             loss = loss + settings.fixmatch_weight * self._fixmatch_loss()
         if self.bag_batches is not None:
             loss = loss + settings.bag_loss_weight * self._bag_loss()
@@ -765,6 +810,42 @@ class FoldTraining:
 
         student_logits = self._forward(strong_view, extra_masking=True)['logits']
         return self.fixmatch.loss(student_logits, pseudo_labels, confident)
+
+    def _mean_teacher_loss(self, outputs, waveforms):
+        """Consistency with the EMA teacher, already multiplied by its ramped-up weight.
+
+        On the unlabelled songs the teacher sees the weak view and the student the strong one
+        (the two views of the FixMatch path; FixMatch itself is added on the same forward
+        passes unless `fixmatch_weight` is 0). With `mean_teacher_all_rows` the rows of the
+        training batch take part too: the teacher sees the same augmented audio as the student,
+        without spectrogram augmentation and dropout.
+        """
+        settings = self.settings
+        steps_per_epoch = settings.samples_per_epoch // settings.batch_size
+        rampup_steps = settings.mean_teacher_rampup_epochs * steps_per_epoch
+        weight = settings.mean_teacher_weight * rampup(self.ema.step, rampup_steps)
+        loss = 0.0
+
+        if settings.mean_teacher_all_rows:
+            with torch.no_grad():
+                teacher_outputs = self.ema.model(waveforms)
+            loss = loss + weight * consistency_loss(outputs, teacher_outputs)
+
+        if self.unlabelled_batches is not None:
+            weak_view, strong_view = next(self.unlabelled_batches)
+            weak_view, strong_view = weak_view.to(self.device), strong_view.to(self.device)
+            with torch.no_grad():
+                teacher_outputs = self.ema.model(weak_view)
+            student_outputs = self._forward(strong_view, extra_masking=True)
+            loss = loss + weight * consistency_loss(student_outputs, teacher_outputs)
+
+            if settings.fixmatch_weight > 0:
+                pseudo_labels, confident = self.fixmatch.pseudo_labels(teacher_outputs['logits'])
+                fixmatch_loss = self.fixmatch.loss(
+                    student_outputs['logits'], pseudo_labels, confident
+                )
+                loss = loss + settings.fixmatch_weight * fixmatch_loss
+        return loss
 
     def _bag_loss(self):
         bags, dialects = next(self.bag_batches)  # (n_bags, bag_size, samples), (n_bags,)
@@ -1002,6 +1083,8 @@ def _dry_run(run_name, make_model, settings):
     assert logits.shape == (2, len(CLASSES)), logits.shape
     if settings.bag_loss_weight > 0:
         assert 'log_dialect' in outputs, 'the bag loss needs a model with a factorised head'
+    if settings.element_set_loss_weight > 0:
+        assert 'set_logits' in outputs, 'the element-set loss needs a model with a set decoder'
     print(f'[dry run] forward pass ok, logits {tuple(logits.shape)}')
 
 
