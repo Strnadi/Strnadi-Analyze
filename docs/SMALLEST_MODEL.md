@@ -18,8 +18,8 @@ Rows marked "one seed" have a seed-to-seed spread of about 0.2 points on top of 
 | `merged_190k_tags` (three seeds) | 190 k | 96.96 +- 0.22 % | |
 | `merged_108k_tags` | 108 k | 96.66 % | -0.30 [-0.67, +0.07] |
 | `merged_72k_tags` | 72 k | 96.55 % | -0.41 [-0.80, -0.02] |
-| `merged_49k_tags` | 49 k | 96.69 % | -0.27 [-0.65, +0.09] |
-| `merged_25k_tags` | 25 k | 96.61 % | -0.35 [-0.79, +0.07] |
+| `merged_49k_tags` (three seeds) | 49 k | 96.74 +- 0.07 % | -0.22 [-0.49, +0.05] |
+| `merged_25k_tags` (three seeds) | 25 k | 96.52 +- 0.07 % | -0.44 [-0.78, -0.13] |
 | `merged_12k_tags` | 12 k | 95.55 % | -1.41 [-1.93, -0.92] |
 | `merged_5k_tags` | 5 k | 94.86 % | -2.10 [-2.74, -1.47] |
 | `merged_49k_tags_drop01` (49 k, dropout 0.1 instead of 0.3) | 49 k | 96.41 % | -0.55 [-0.98, -0.12] |
@@ -37,7 +37,7 @@ help the small network (the tuned 0.3 stays).
 | `lottery_190k_sparse90` | 19 k | 96.83 % | -0.13 [-0.48, +0.20] |
 | `lottery_190k_sparse95` | 9.4 k | 96.27 % | -0.69 [-1.17, -0.20] |
 | `lottery_49k_sparse50` | 24 k of 49 k | 96.75 % | -0.21 [-0.61, +0.18] |
-| `lottery_49k_sparse70` | 14 k of 49 k | 96.78 % | -0.19 [-0.64, +0.26] |
+| `lottery_49k_sparse70` (three seeds) | 14 k of 49 k | 96.71 +- 0.06 % | -0.25 [-0.57, +0.06] |
 
 A lottery ticket: every fold takes the zeros of its own trained dense model (the smallest
 weights over all layers) and trains again from the same initial weights with them held at zero.
@@ -48,11 +48,24 @@ weights survive matters. Zeros at random places give what a narrower network giv
 
 | Run | Method | Accuracy | Against the baseline |
 |---|---|---|---|
-| `gmp_190k_sparse90` | gradual magnitude pruning, 90 % | training | |
-| `gmp_190k_sparse95` | gradual magnitude pruning, 95 % | training | |
-| `acdc_190k_sparse90` | alternating compressed / decompressed, 90 % | training | |
-| `rigl_190k_sparse90` | RigL (sparse from the first step), 90 % | training | |
-| `gmp_49k_sparse70` | gradual magnitude pruning, 70 %, 49 k network | training | |
+| `gmp_190k_sparse90` | gradual magnitude pruning, 90 % | 96.78 % | -0.19 [-0.57, +0.19] |
+| `gmp_190k_sparse95` | gradual magnitude pruning, 95 % | 96.83 % | -0.13 [-0.53, +0.26] |
+| `acdc_190k_sparse90` | alternating compressed / decompressed, 90 % | 96.02 % | -0.94 [-1.44, -0.48] |
+| `rigl_190k_sparse90` | RigL (sparse from the first step), 90 % | 96.61 % | -0.35 [-0.76, +0.04] |
+| `gmp_49k_sparse70` | gradual magnitude pruning, 70 %, 49 k network | 96.44 % | -0.52 [-0.96, -0.11] |
+
+Gradual magnitude pruning reaches the lottery ticket at 90 % zeros in one training (96.78
+against 96.83 %) and goes further: at 95 % zeros (9,400 weights) it holds 96.83 % where the
+one-shot ticket falls to 96.27 %. RigL, which never trains a dense network, is close behind
+(96.61 %); AC/DC is not (96.02 %). On the 49 k network the order is the other way round (ticket
+96.78 %, gradual pruning 96.44 %). With one seed each (about 0.2 points of seed noise) only the
+AC/DC result and the 95 % comparison are outside it.
+
+Scheduled sparsity needs two things from the trainer, both found the hard way: while the zeros
+are still being placed the validated network is not the one that will be shipped, so no
+checkpoint may be kept and early stopping must not fire before the schedule has ended
+(`checkpoint_from_epoch`; without it gradual pruning scored 78 %); and the network is evaluated
+at exactly the final share of zeros only from then on.
 
 ## 2. Fewer bits per weight
 
@@ -66,10 +79,18 @@ weights survive matters. Zeros at random places give what a narrower network giv
 | `qat_lsq_2bit_190k` | 2 bits (four levels), learned step | 96.91 % | -0.05 [-0.42, +0.33] |
 | `qat_lsq_3bit_25k` | 3 bits, learned step, 25 k network | 95.75 % | -1.21 [-1.76, -0.69] |
 | `qat_lsq_2bit_25k` | 2 bits, learned step, 25 k network | 95.13 % | -1.83 [-2.41, -1.26] |
-| `qat_w4a8_190k` | 4-bit weights AND 8-bit activations (LSQ+) | training | |
-| `qat_lsq_2bit_49k` | 2 bits, learned step, 49 k network | training | |
-| `qat_lsq_3bit_49k` | 3 bits, learned step, 49 k network | training | |
-| `gmp_190k_sparse90_lsq3` | 90 % zeros and 3 bits together | training | |
+| `qat_w4a8_190k` | 4-bit weights AND 8-bit activations (LSQ+) | 96.72 % | -0.24 [-0.62, +0.13] |
+| `qat_lsq_2bit_49k` | 2 bits, learned step, 49 k network | 95.89 % | -1.07 [-1.56, -0.61] |
+| `qat_lsq_3bit_49k` | 3 bits, learned step, 49 k network | 96.22 % | -0.74 [-1.23, -0.27] |
+| `gmp_190k_sparse90_lsq3` | 90 % zeros and 3 bits together | 96.39 % | -0.57 [-1.01, -0.16] |
+
+Learned steps are what makes two bits work: 96.91 % on the 0.19 M network, against 95.66 %
+with the grid set by the largest weight. Three values are no better with a learned step than
+with BitNet's layer mean. The small networks do not take few bits: at 49 k, 3 bits cost 0.7 and
+2 bits 1.1 points; at 25 k, 1.2 and 1.8. Zeros and few bits together (90 % and 3 bits) cost
+0.6. Training with 8-bit activations as well as 4-bit weights costs nothing that can be
+measured (96.72 %, -0.24 [-0.62, +0.13]): an integer-only target is within reach, though the
+integer graph itself is still made by the runtime's converter.
 
 ### Rounding a finished network (no retraining)
 
@@ -82,11 +103,12 @@ weights survive matters. Zeros at random places give what a narrower network giv
 | `lottery_190k_sparse70` | 97.14 | 96.97 | 97.08 | 96.72 |
 | `lottery_190k_sparse90` | 96.83 | 96.89 | 96.72 | 96.44 |
 | `merged_25k_tags` | 96.61 | 96.52 | 96.44 | 92.69 |
-| `lottery_49k_sparse70` | 96.78 | 96.72 | 96.61 | 95.69 |
+| `lottery_49k_sparse70` (seeds 0 / 1 / 2) | 96.78 / 96.72 / 96.66 | 96.72 / 96.66 / 96.72 | 96.61 / 96.66 / 96.25 | 95.69 / 96.27 / 95.86 |
 | `compress_ternary_190k` (already three values) | 96.69 | 96.69 | 96.69 | 96.69 |
 
-Four bits cost nothing on any of them (within 0.1 points, four clips); the smaller the network
-the more the third bit costs; the sparse networks tolerate it best.
+Five bits cost nothing on any of them. Four bits cost nothing on the larger ones and up to 0.4
+points on the small ones (one seed of the sparse 49 k network, the 25 k network); the smaller the
+network the more the third bit costs.
 
 ### Rounding and pruning a finished network with calibration data (`evaluation/calibrated_compression.py`)
 
@@ -122,22 +144,30 @@ PyTorch model: largest difference of a class probability 3e-9 without rounding).
 | The median over time as an unsorted selection; average pooling off the runtime's slow path | 1.8 -> 0.9 ms and 0.7 ms |
 | Tensor names shortened | about 20 kB |
 
-Measured so far (one thread of a loaded x86 server; the times are for comparison with each other):
+Final models (trained on all data), one thread of a loaded x86 server; the times are for
+comparison with each other. "One window" is waveform in, answers out:
 
 | Graph, waveform in | File | gzip | One window |
 |---|---|---|---|
 | 0.19 M, ordinary export (`serving/export_onnx.py`) | 3.43 MB | | 11.6 ms |
-| 0.19 M, compact, float weights | 0.77 MB | 0.71 MB | 8.8 ms |
-| 0.19 M, compact, 4-bit weights | 128 kB | 98 kB | 8.8 ms |
-| 0.19 M with 90 % zeros, compact, 4-bit weights | 67 kB | 40 kB | as the 0.19 M |
-| 49 k, compact, 4-bit weights | 52 kB | 36 kB | 4.4 ms |
+| 0.19 M, compact, float weights | 0.77 MB | 0.71 MB | 6.4 ms |
+| 0.19 M, compact, 4-bit weights | 128 kB | 112 kB | 6.4 ms |
+| 49 k, compact, 4-bit weights | 52 kB | 38 kB | 4.8 ms |
+| 49 k with 70 % zeros, compact, 5-bit weights | 44 kB | 30 kB | 5.0 ms |
+| 25 k, compact, 5-bit weights | 42 kB | 29 kB | 5.2 ms |
 | detector and 0.19 M classifier, gated, ordinary (`serving/export_gated.py`) | 3.55 MB | | 3.4 ms closed, 15.3 ms open |
-| `detector_shared_w16` (8 bits) and 0.19 M classifier (4 bits), gated, compact, one spectrogram | 152 kB | 111 kB | 2.0 ms closed, 6.7 ms open |
+| `detector_shared_w16` (8 bits) and 0.19 M classifier (4 bits), gated, compact | 152 kB | 111 kB | 2.0 ms closed, 7.1 ms open |
+| `detector_shared_w16` (8 bits) and 49 k classifier with 70 % zeros (5 bits), gated, compact | 65 kB | 40 kB | 2.1 ms closed, 5.3 ms open |
 
-On 400 real windows (all 64 "no song" clips and 336 others) the last graph names the class the
-float models name on every window, and its gate never closes on a window the classifier would
-have named a song. Of what remains of a 49 k graph, about half is not weights: 13 kB of graph
-structure, 9 kB of biases and scales, 5 kB of filterbank.
+On 400 real windows (all 64 "no song" clips and 336 others) every compact graph names the class
+the float models name on every window, and the gate never closes on a window the classifier
+would have named a song.
+
+Two things the table says beyond size. The network is no longer where the time goes: of the
+5 ms of a 49 k graph, 1.8 are the spectrogram and 0.9 the median over time, so a network of a
+quarter of the size is only a fifth faster, and the 25 k network is not faster at all on this
+processor. And below 50 k parameters the file is mostly not weights: 13 kB of graph structure,
+9 kB of biases and scales and 5 kB of filterbank stay whatever the network.
 
 ## 4. The detector (`model/band_tcn.py`, on the classifier's frames)
 
@@ -185,20 +215,42 @@ the dialects moved slightly apart (cosines -0.03 to -0.16). The limit of 60 degr
 reached. Between two folds the same class still points the same way (cosine 0.82 without any
 alignment), because every training starts from the same layout. `losses/species_atlas.py`
 (`LearnedSpeciesAtlas`) is the same for several species: classes of a species stay neighbours,
-species stay more than a right angle apart, nothing else is prescribed.
+species stay more than a right angle apart, nothing else is prescribed. `NestedAtlas` in the
+same file takes a tree of any depth (species -> dialect -> individual): every leaf is one
+direction of the whole embedding, and how far apart two leaves must be depends only on where
+their branches part, so species are clusters and dialects clusters inside them. Checked on
+synthetic embeddings only: there is no second species in the workspace.
 
 ## 6. What to ship
 
-Not decided: the scheduled-sparsity runs, the 2- and 3-bit runs on the 49 k network and the
-second and third seeds of the candidates are still training. What the single seeds say so far:
+**`lottery_49k_sparse70` behind `detector_shared_w16`, 5-bit weights, in one compact graph**
+(`runs/lottery_49k_sparse70/final`, `runs/detector_shared_w16/final`; written to
+`export/strnadi_compact_gated_49k_sparse70.onnx`, and without the detector to
+`export/strnadi_compact_49k_sparse70.onnx`):
 
-- **Accuracy first:** the 0.19 M network with 2-bit weights trained with learned steps
-  (`qat_lsq_2bit_190k`, 96.91 %, 47 kB of weights) or with 90 % of its weights removed
-  (`lottery_190k_sparse90`, 96.83 %, 19 k weights) loses nothing that can be measured. Neither
-  is faster than the dense 0.19 M network.
-- **Size and speed first:** the 49 k network with 70 % of its weights removed
-  (`lottery_49k_sparse70`, 96.78 %; 96.61 % with 4-bit weights): 14 thousand weights, half the
-  arithmetic of the 0.19 M network.
-- Below about 15 thousand weights that are not zero, or below 25 thousand in a dense network,
-  accuracy falls, and a network of 25 k does not take fewer than 4 bits.
-- The detector: `detector_shared_w16`.
+| | The model in use (`merged_190k_tags`, ordinary export, 8 k detector) | This one |
+|---|---|---|
+| Accuracy on held-out clips (three seeds) | 96.96 +- 0.22 % | 96.71 +- 0.06 % (-0.25 [-0.57, +0.06]) |
+| Weights of the classifier that are not zero | 190 k | 14 k |
+| Bits per weight | 32 | 5 |
+| Detector | 7,968 parameters, its own spectrogram | 2,848 parameters, the classifier's spectrogram |
+| One file with both | 3.55 MB | 65 kB (40 kB gzipped) |
+| A window without a song / with a song | 3.4 / 15.3 ms | 2.1 / 5.3 ms |
+| Whole recordings (663 annotated songs): found / labelled right | 99.7 % / 99.2 % | 99.5 % / 98.8 % |
+| Element tags: onset of the terminal elements, median error | 18 ms | 19 ms |
+| Element tags: class read from the tags alone | 94.2 % | 92.8 % |
+
+It gives up a quarter of a point on the clips (inside the interval), three songs' worth on the
+whole recordings and a little of the tag quality, for a file one fiftieth of the size and a
+third of the time. Where that quarter point matters more than size:
+
+- `qat_lsq_2bit_190k` (96.91 %, one seed): the 0.19 M network with 2-bit weights, 47 kB of
+  weights, as fast as the 0.19 M network;
+- `gmp_190k_sparse95` (96.83 %, one seed): 9,400 weights, the fewest that held, found in one
+  training. Its second and third seed and its all-data model were not trained (the compute
+  budget of the day was used up); it should not be shipped on one seed.
+
+Not done: the integer graph for `qat_w4a8_190k` with its learned scales (the accuracy of the
+simulation is measured, the export is the runtime's converter); second and third seeds of the
+low-bit and scheduled-sparsity runs other than the ones named; the pretrained encoders and the
+new designs of the same batch are still untrained.

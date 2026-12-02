@@ -8,7 +8,8 @@
 # **Differs from `merged_49k_tags` in:** the model class, `CompressedStrnadNet(weight_bits=3, quantizer='lsq')`.
 # Otherwise the same recipe and seed.
 #
-# **Status:** written 2026-12-02, not trained.
+# **Status:** trained on Modal 2026-12-02, one seed: 96.22 % against 96.96 +- 0.22 % of
+# `merged_190k_tags` (three seeds). `docs/SMALLEST_MODEL.md` has the table.
 #
 # Run from the repository root with `python -m experiments.qat_lsq_3bit_49k`.
 # Training writes to `$STRNADI_WS/runs/qat_lsq_3bit_49k/` (TensorBoard: `tb/` in every fold directory).

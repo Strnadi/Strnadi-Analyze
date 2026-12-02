@@ -11,7 +11,7 @@
 # **Differs from `merged_190k_tags` in:** the network: stage widths (3, 6, 12, 24), temporal width 24,
 # a 24-number embedding, two temporal layers instead of three.
 #
-# **Status:** trained on Modal 2026-12-02, one seed: 96.61 % (seed 1: 96.44 %) against 96.96 +- 0.22 % of
+# **Status:** trained on Modal 2026-12-02, one seed: 96.61 % (three seeds: 96.52 +- 0.07 %) against 96.96 +- 0.22 % of
 # `merged_190k_tags` (three seeds). `docs/SMALLEST_MODEL.md` has the table.
 #
 # Run from the repository root with `python -m experiments.merged_25k_tags`.

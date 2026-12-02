@@ -8,7 +8,8 @@
 # **Differs from `merged_190k_tags` in:** the model class, `CompressedStrnadNet(sparse_method='gmp', sparsity=0.9)`. `checkpoint_from_epoch=22`.
 # Otherwise the same recipe and seed.
 #
-# **Status:** written 2026-12-02, not trained.
+# **Status:** trained on Modal 2026-12-02, one seed: 96.78 % against 96.96 +- 0.22 % of
+# `merged_190k_tags` (three seeds). `docs/SMALLEST_MODEL.md` has the table.
 #
 # Run from the repository root with `python -m experiments.gmp_190k_sparse90`.
 # Training writes to `$STRNADI_WS/runs/gmp_190k_sparse90/` (TensorBoard: `tb/` in every fold directory).

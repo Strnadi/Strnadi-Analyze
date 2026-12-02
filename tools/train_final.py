@@ -24,8 +24,17 @@ from training.fit import train_final_model
 if __name__ == '__main__':
     for experiment in sys.argv[1:]:
         recipe = importlib.import_module(f'experiments.{experiment}')
-        print(
-            train_final_model(
-                getattr(recipe, 'RUN', experiment), recipe.make_model, recipe.settings
-            )
-        )
+        make_model = getattr(recipe, 'make_model', None)
+        if make_model is None:  # a lottery ticket: the zeros of the dense run's final model
+
+            def make_model(recipe=recipe):
+                mask_from = f'runs/{effective_run_name(recipe.DENSE_RUN)}/final/model.pt'
+                assert os.path.exists(workspace_path(mask_from)), f'train {recipe.DENSE_RUN} first'
+                return CompressedStrnadNet(
+                    mask_from=mask_from,
+                    sparsity=recipe.SPARSITY,
+                    random_mask=recipe.RANDOM_MASK,
+                    **recipe.MODEL_ARGUMENTS,
+                )
+
+        print(train_final_model(getattr(recipe, 'RUN', experiment), make_model, recipe.settings))

@@ -29,8 +29,8 @@ has to be, and none of them is the network:
 4. **Weights as 32-bit floats.** Weights that lie on a grid of few levels per output channel
    (trained that way, `layers/compressed_weight.py`, or rounded here with `--round-bits`: four
    bits cost nothing on the held-out clips, `evaluation/compression.py`) are stored as small
-   integers with one scale per channel, several to a byte: five ternary weights (3^5 = 243),
-   two 4-bit weights. A pruned network is stored as one bit per weight (zero or not) and the
+   integers with one scale per channel, as many to a 32-bit word as fit: twenty three-valued
+   weights (1.6 bits each), eight 4-bit weights, six 5-bit weights (5.3 bits each). A pruned network is stored as one bit per weight (zero or not) and the
    values of the weights that are not zero. The graph unpacks them when it is loaded (integer division and remainder,
    then the scale), so the arithmetic at run time is the same floating-point arithmetic as
    before and no accuracy is lost by this step. The file is also written gzip-compressed
@@ -101,10 +101,16 @@ def _channel_grid(flat):
         magnitude = np.abs(values[values != 0])
         if not len(magnitude):
             continue
-        for divisor in range(1, 9):  # the smallest weight present need not be one step
-            step = magnitude.min() / divisor
+        # rounding to b bits puts the largest weight on level 2^(b-1) - 1; other grids (a
+        # learned step) are found from the smallest weight, which need not be exactly one step
+        candidates = [magnitude.max() / top for top in (1, 3, 7, 15, 31, 63, 127)]
+        candidates += [magnitude.min() / divisor for divisor in range(1, 9)]
+        for step in candidates:
             multiples = values / step
-            if np.abs(multiples - np.round(multiples)).max() < 2e-3:
+            if (
+                np.abs(multiples - np.round(multiples)).max() < 2e-3
+                and np.abs(multiples).max() < 127.5
+            ):
                 break
         else:
             return None
@@ -141,23 +147,23 @@ def integer_weights(model, minimum=64):
     constant = lambda name, value, kind: numpy_helper.from_array(np.array(value, kind), name)
 
     def pack(digits, base):
-        """Digits in [0, base) as bytes, several to a byte; also how many a byte holds."""
-        per_byte = max(1, int(np.log(256) / np.log(max(base, 2)) + 1e-9))
-        digits = np.concatenate([digits, np.zeros(-len(digits) % per_byte, np.int64)])
-        return (digits.reshape(-1, per_byte) * base ** np.arange(per_byte)).sum(1).astype(
-            np.uint8
-        ), per_byte
+        """Digits in [0, base) as 32-bit words, as many to a word as fit (20 three-valued, 8 of
+        15 levels, 6 of 31); also how many a word holds."""
+        per_word = max(1, int(32 * np.log(2) / np.log(max(base, 2)) + 1e-9))
+        digits = np.concatenate([digits, np.zeros(-len(digits) % per_word, np.int64)])
+        words = (digits.reshape(-1, per_word) * base ** np.arange(per_word, dtype=np.int64)).sum(1)
+        return words.astype(np.uint32), per_word
 
-    def unpack(prefix, packed, base, per_byte):
-        """Initialisers and nodes that turn the bytes back into `<prefix>/digits` (int32, flat,
-        padded to whole bytes)."""
+    def unpack(prefix, packed, base, per_word):
+        """Initialisers and nodes that turn the words back into `<prefix>/digits` (int64, flat,
+        padded to whole words)."""
         model.graph.initializer.extend([
-            numpy_helper.from_array(packed, f'{prefix}/bytes'),
-            constant(f'{prefix}/place', (base ** np.arange(per_byte))[None, :], np.int32),
-            constant(f'{prefix}/base', base, np.int32),
+            numpy_helper.from_array(packed, f'{prefix}/words'),
+            constant(f'{prefix}/place', (base ** np.arange(per_word, dtype=np.int64))[None, :], np.int64),
+            constant(f'{prefix}/base', base, np.int64),
         ])  # fmt: skip
         return [
-            helper.make_node('Cast', [f'{prefix}/bytes'], [f'{prefix}/int'], to=TensorProto.INT32),
+            helper.make_node('Cast', [f'{prefix}/words'], [f'{prefix}/int'], to=TensorProto.INT64),
             helper.make_node('Unsqueeze', [f'{prefix}/int', 'packed/axis1'], [f'{prefix}/column']),
             helper.make_node('Div', [f'{prefix}/column', f'{prefix}/place'], [f'{prefix}/shifted']),
             helper.make_node('Mod', [f'{prefix}/shifted', f'{prefix}/base'], [f'{prefix}/digits2']),
@@ -171,29 +177,28 @@ def integer_weights(model, minimum=64):
             constant('packed/axis0', [0], np.int64),
             constant('packed/zero', [0], np.int64),
             constant('packed/one', 1, np.int64),
-            constant('packed/int_zero', 0, np.int32),
+            constant('packed/int_zero', 0, np.int64),
         ])  # fmt: skip
     for (n_levels, lowest), tensors in groups.items():
         levels_flat = np.concatenate([levels.reshape(-1) for _, _, levels, _ in tensors])
         sizes = [int(np.prod(shape)) for _, shape, _, _ in tensors]
         total, reach = len(levels_flat), -lowest
         group = f'packed{n_levels}'
-        dense, per_byte = pack(levels_flat - lowest, n_levels)
+        dense, per_word = pack(levels_flat - lowest, n_levels)
         # the other way to store them: one bit per weight (zero or not) and the non-zero values
         # only, whose alphabet no longer holds the zero
         present = levels_flat != 0
         codes = np.where(levels_flat < 0, levels_flat + reach, levels_flat + reach - 1)[present]
-        bitmap, _ = pack(present.astype(np.int64), 2)
-        values, values_per_byte = pack(codes, 2 * reach)
+        bitmap, bitmap_per_word = pack(present.astype(np.int64), 2)
+        values, values_per_word = pack(codes, 2 * reach)
         if len(bitmap) + len(values) < len(dense):
             model.graph.initializer.extend([
-                constant(f'{group}/reach', reach, np.int32),
+                constant(f'{group}/reach', reach, np.int64),
                 constant(f'{group}/total', [total], np.int64),
                 constant(f'{group}/sizes', sizes, np.int64),
             ])  # fmt: skip
-            new_nodes += unpack(f'{group}/bitmap', bitmap, 2, 8) + unpack(
-                f'{group}/values', values, 2 * reach, values_per_byte
-            )
+            new_nodes += unpack(f'{group}/bitmap', bitmap, 2, bitmap_per_word)
+            new_nodes += unpack(f'{group}/values', values, 2 * reach, values_per_word)
             new_nodes += [
                 helper.make_node(
                     'Slice',
@@ -208,7 +213,7 @@ def integer_weights(model, minimum=64):
                     'GreaterOrEqual', [f'{group}/shifted', 'packed/int_zero'], [f'{group}/positive']
                 ),
                 helper.make_node(
-                    'Cast', [f'{group}/positive'], [f'{group}/positive_int'], to=TensorProto.INT32
+                    'Cast', [f'{group}/positive'], [f'{group}/positive_int'], to=TensorProto.INT64
                 ),
                 helper.make_node(
                     'Add', [f'{group}/shifted', f'{group}/positive_int'], [f'{group}/level']
@@ -238,9 +243,9 @@ def integer_weights(model, minimum=64):
                     axis=0,
                 ),
             ]
-            stored += len(bitmap) + len(values)
+            stored += 4 * (len(bitmap) + len(values))
         else:
-            padding = -total % per_byte
+            padding = -total % per_word
             pieces = [f'{name}/grid_flat' for name, _, _, _ in tensors] + (
                 [f'{group}/padding'] if padding else []
             )
@@ -248,14 +253,14 @@ def integer_weights(model, minimum=64):
                 constant(f'{group}/lowest', lowest, np.float32),
                 constant(f'{group}/sizes', sizes + ([padding] if padding else []), np.int64),
             ])  # fmt: skip
-            new_nodes += unpack(group, dense, n_levels, per_byte) + [
+            new_nodes += unpack(group, dense, n_levels, per_word) + [
                 helper.make_node(
                     'Cast', [f'{group}/digits'], [f'{group}/float'], to=TensorProto.FLOAT
                 ),
                 helper.make_node('Add', [f'{group}/float', f'{group}/lowest'], [f'{group}/signed']),
                 helper.make_node('Split', [f'{group}/signed', f'{group}/sizes'], pieces, axis=0),
             ]
-            stored += len(dense)
+            stored += 4 * len(dense)
         for name, shape, _, steps in tensors:
             scale = steps.astype(np.float32).reshape([shape[0]] + [1] * (len(shape) - 1))
             model.graph.initializer.extend(

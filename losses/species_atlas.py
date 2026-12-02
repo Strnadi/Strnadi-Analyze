@@ -1,15 +1,21 @@
 """One embedding for several species: a place for every species, and inside every species a place
 for each of its classes (dialects, call types, individuals).
 
-Two versions. `SpeciesAtlas` (below, described first) fixes every place by the name it belongs
-to. `LearnedSpeciesAtlas` (end of the file) lets the places find themselves and only forbids two
-of them to coincide: classes of one species stay neighbours, species stay apart.
+Three versions:
 
-`losses/fixed_prototypes.py` gives the seven Yellowhammer classes fixed directions, so that the
-2-D map of the embedding is the same after every retraining. A platform with several projects
-needs the same one level up: a map on which every species has its own region, and inside the
-region the species' own classes. This module is that design; it is not yet used by the trainer
-(there is no second species in the workspace to train it on).
+- `NestedAtlas` (end of the file) is purely geometric: every leaf of a tree (species ->
+  dialect -> individual, to any depth) owns one direction of the WHOLE embedding, a parameter.
+  The only rule is how far apart two leaves have to be, and it depends on where their branches
+  part: leaves of different species far apart, dialects of one species nearer, individuals of
+  one dialect nearer still. Species are then clusters and dialects clusters inside them, with
+  nothing prescribed about where any of them lies.
+- `LearnedSpeciesAtlas` is its two-level case (species, class), with a 2-D read-out.
+- `SpeciesAtlas` (described next) fixes every place by the name it belongs to and reads the
+  embedding in two blocks. It exists for one property the learned ones cannot give: adding a
+  species moves nothing, with no training at all. Its price is that nothing in it says which
+  species or classes are alike.
+
+`SpeciesAtlas` in detail:
 
 The embedding is read in two blocks:
 
@@ -316,3 +322,142 @@ class LearnedSpeciesAtlas(nn.Module):
                 inside = weights @ class_places[name] / weights.sum(1, keepdim=True).clamp_min(1e-6)
                 points[rows] += zoom * spacing * inside
         return points, species_index
+
+
+class NestedAtlas(nn.Module):
+    """Clusters inside clusters, to any depth, in one embedding.
+
+    Every leaf of a tree owns a learned direction. For two leaves, the level at which their
+    paths part decides the band their cosine has to stay in:
+
+        part at the root (other species)            cosine at most  `bands[0][1]`
+        part one level down (same species)          cosine between  `bands[1]`
+        part two levels down (same dialect)         cosine between  `bands[2]`
+        ...
+
+    With the default bands (-1, 0.0), (0.2, 0.5), (0.6, 0.85): species at least a right angle
+    apart; dialects of a species between 60 and 78 degrees; individuals of a dialect between 32
+    and 53 degrees. A node's place is the mean direction of its leaves, so a clip known only as
+    "this species" or "this dialect" is pulled towards that node (the best-matching leaf under
+    it stands for it), and reading a clip at any level is one matrix product.
+
+    Capacity: directions that are pairwise at least a right angle apart are few (at most twice
+    the size of the embedding); for hundreds of species raise `bands[0][1]` to 0.2 or 0.3, which
+    allows exponentially many.
+
+    Args:
+        tree: nested dicts ending in lists of leaf names, all leaves at the same depth, e.g.
+            {'yellowhammer': {'BC': ['male 1', 'male 2'], 'XB': [...]}, 'tree pipit': {...}}
+            or two levels: {'yellowhammer': ['BC', 'BE'], 'ortolan': ['a', 'b']}.
+        dim: size of the embedding.
+        bands: (lowest, highest) cosine for pairs that part at each level, root first.
+    """
+
+    def __init__(self, tree, dim=128, bands=((-1.0, 0.0), (0.2, 0.5), (0.6, 0.85)),
+                 apart_weight=10.0, stay_weight=1.0):  # fmt: skip
+        super().__init__()
+
+        def leaves(node, path):
+            if isinstance(node, dict):
+                return [
+                    leaf for name, child in node.items() for leaf in leaves(child, path + (name,))
+                ]
+            return [path + (name,) for name in node]
+
+        self.paths = leaves(tree, ())
+        self.depth = len(self.paths[0])
+        assert all(len(path) == self.depth for path in self.paths), 'leaves at one depth'
+        assert len(bands) >= self.depth, 'a band for every level'
+        self.apart_weight, self.stay_weight = apart_weight, stay_weight
+        start = np.stack([_direction('/'.join(path), dim) for path in self.paths])
+        self.places = nn.Parameter(torch.from_numpy(start))
+        # the level at which every pair of leaves parts: 0 = different at the root
+        n = len(self.paths)
+        parts = torch.zeros(n, n, dtype=torch.long)
+        for i, a in enumerate(self.paths):
+            for j, b in enumerate(self.paths):
+                parts[i, j] = next(
+                    (level for level in range(self.depth) if a[level] != b[level]), self.depth
+                )
+        low = torch.tensor([band[0] for band in bands] + [1.0])
+        high = torch.tensor([band[1] for band in bands] + [1.0])
+        self.register_buffer('lowest', low[parts.clamp_max(len(bands))])
+        self.register_buffer('highest', high[parts.clamp_max(len(bands))])
+        self.register_buffer('pairs', torch.triu(parts < self.depth, diagonal=1))
+        # for every level, which node (numbered in order of appearance) every leaf belongs to
+        nodes = []
+        for level in range(1, self.depth + 1):
+            names = list(dict.fromkeys(path[:level] for path in self.paths))
+            nodes.append(torch.tensor([names.index(path[:level]) for path in self.paths]))
+        self.register_buffer('node_of_leaf', torch.stack(nodes))  # (depth, leaves)
+        self.node_names = [
+            list(dict.fromkeys(path[:level] for path in self.paths))
+            for level in range(1, self.depth + 1)
+        ]
+        self.register_buffer('previous', torch.full_like(self.places.data, float('nan')))
+
+    def separation(self):
+        """Squared distance of every pair's cosine from its band, averaged."""
+        unit = F.normalize(self.places, dim=1)
+        cosines = unit @ unit.T
+        outside = F.relu(cosines - self.highest) + F.relu(self.lowest - cosines)
+        return outside[self.pairs].pow(2).mean() if self.pairs.any() else cosines.sum() * 0
+
+    def loss(self, embedding, node, level=None, scale=16.0, margin=0.2):
+        """Pull every clip towards its node, keep the leaves in their bands.
+
+        Args:
+            embedding: (B, dim).
+            node: (B,) index of the clip's node at `level` (`node_names[level - 1]`).
+            level: (B,) how deep each clip is labelled, 1 = top level only ... depth = a leaf
+                (default: all leaves).
+        """
+        unit = F.normalize(embedding.float(), dim=1)
+        cosines = unit @ F.normalize(self.places, dim=1).T  # (B, leaves)
+        if level is None:
+            level = torch.full_like(node, self.depth)
+        total = self.apart_weight * self.separation()
+        for depth in range(1, self.depth + 1):
+            rows = level == depth
+            if not rows.any():
+                continue
+            membership = self.node_of_leaf[depth - 1]  # (leaves,) node of every leaf at this level
+            n_nodes = int(membership.max()) + 1
+            # a node is as near as its nearest leaf
+            per_node = torch.stack(
+                [cosines[rows][:, membership == index].amax(1) for index in range(n_nodes)], 1
+            )
+            one_hot = F.one_hot(node[rows], n_nodes).float()
+            share = rows.float().mean()
+            total = total + share * F.cross_entropy(
+                scale * (per_node - margin * one_hot), node[rows]
+            )
+        kept = ~torch.isnan(self.previous).any(1)
+        if kept.any():
+            moved = F.normalize(self.places[kept], dim=1) - self.previous[kept]
+            total = total + self.stay_weight * moved.pow(2).sum(1).mean()
+        return total
+
+    @torch.no_grad()
+    def read(self, embedding, level=None):
+        """The node every clip is nearest to at `level` (default: the leaves): (N,) indices into
+        `node_names[level - 1]`, and (N,) the cosine to it."""
+        level = level or self.depth
+        unit = F.normalize(torch.as_tensor(embedding).float(), dim=1)
+        cosines = unit @ F.normalize(self.places, dim=1).T
+        best = cosines.argmax(1)
+        return self.node_of_leaf[level - 1][best], cosines.amax(1)
+
+    def extended(self, tree):
+        """An atlas for a larger tree that starts from this one and holds the old leaves near
+        where they are; the new ones are free to find their place."""
+        new = NestedAtlas(
+            tree, self.places.shape[1], apart_weight=self.apart_weight, stay_weight=self.stay_weight
+        )
+        new.lowest, new.highest = new.lowest.clone(), new.highest.clone()
+        with torch.no_grad():
+            for row, path in enumerate(new.paths):
+                if path in self.paths:
+                    new.places[row] = self.places[self.paths.index(path)]
+                    new.previous[row] = F.normalize(self.places[self.paths.index(path)], dim=0)
+        return new

@@ -7,7 +7,7 @@
 #
 # **Differs from `merged_49k_tags` in:** the weights: `tools.lottery_ticket.train_sparse(..., sparsity=0.7)`. Same recipe, same seed.
 #
-# **Status:** trained on Modal 2026-12-02, one seed: 96.78 % against 96.96 +- 0.22 % of
+# **Status:** trained on Modal 2026-12-02, one seed: 96.78 % (three seeds: 96.71 +- 0.06 %) against 96.96 +- 0.22 % of
 # `merged_190k_tags` (three seeds). `docs/SMALLEST_MODEL.md` has the table.
 #
 # Run from the repository root with `python -m experiments.lottery_49k_sparse70`.
