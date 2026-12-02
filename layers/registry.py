@@ -1,5 +1,7 @@
 """Builders that turn a few config words into layer instances, so model files stay declarative."""
 
+import functools
+
 import torch.nn as nn
 
 
@@ -17,7 +19,10 @@ def build_frontend(
     """Waveform (B, N) -> spectrogram (B, C, n_bins, N / hop) front-end.
 
     bank: mel | linear
-    norm: median | percentile | meanstd | pcen | magma | delta   (`norm_kw` goes to its constructor)
+    norm: median | percentile | meanstd | pcen | magma | delta | db | median_delta
+    (`norm_kw` goes to its constructor). `delta` is the legacy dB picture with its two time
+    derivatives and no median removal; `db` is that picture without the derivatives;
+    `median_delta` is the default `median` with the derivatives added.
     n_fft: an int, or a list of ints for a multi-resolution stack (one channel group per window
     length).
     """
@@ -25,6 +30,7 @@ def build_frontend(
     from .db_minmax_magma import DbMinMaxMagma
     from .linear_filterbank import LinearFilterbank
     from .log_meanstd_norm import LogMeanStdNorm
+    from .log_median_delta_norm import LogMedianDeltaNorm
     from .log_median_norm import LogMedianNorm
     from .log_percentile_norm import LogPercentileNorm
     from .mel_filterbank import MelFilterbank
@@ -42,6 +48,8 @@ def build_frontend(
         'pcen': PCEN,
         'magma': DbMinMaxMagma,
         'delta': DbDeltaChannels,
+        'db': functools.partial(DbDeltaChannels, deltas=False),
+        'median_delta': LogMedianDeltaNorm,
     }
 
     def single_resolution(window_length):
