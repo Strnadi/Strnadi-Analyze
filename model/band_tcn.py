@@ -18,7 +18,9 @@ scans with the same code as the classifiers; a detector uses `1 - p(None)`.
 import torch.nn as nn
 
 from layers.attentive_stats_pool import AttentiveStatsPool
+from layers.compressed_weight import compress_weights
 from layers.registry import build_frontend
+from layers.time_pooled_norm import TimePooledNorm
 from model.base import Model
 
 
@@ -56,15 +58,36 @@ class BandTCN(Model):
         n_bands: mel bands of the front-end (they become the input channels).
         width: channels of the convolution blocks.
         n_blocks: number of depthwise-separable blocks.
-        hop: samples between spectrogram frames (640 = 20 ms).
+        hop: samples between STFT frames (640 = 20 ms).
+        frame_pool: 1, or how many STFT frames are averaged into one frame of the network. With
+            `hop=320, frame_pool=2` the detector works at its usual 20 ms frames but from the
+            classifier's own STFT (10 ms frames, same window and bins), so a graph or a service
+            that runs both computes the spectrogram once (`serving/export_gated.py`).
+        weight_bits, ternary: train with compressed weights (`layers/compressed_weight.py`):
+            a number of bits per weight, or 'bitnet' / 'twn' / 'lsq' for three values per
+            weight; `quantizer='lsq'` learns the step of the rounding.
         drop: dropout before the classifier.
 
     `forward` returns a dict: `logits` (B, n_classes), `emb` (B, width), `att` (B, T) frame weights.
     """
 
-    def __init__(self, n_classes=7, n_bands=40, width=32, n_blocks=4, hop=640, drop=0.1):
+    def __init__(
+        self,
+        n_classes=7,
+        n_bands=40,
+        width=32,
+        n_blocks=4,
+        hop=640,
+        drop=0.1,
+        frame_pool=1,
+        weight_bits=0,
+        ternary=None,
+        quantizer='max',
+    ):
         super().__init__()
         self.frontend = build_frontend(n_bins=n_bands, hop=hop)
+        if frame_pool > 1:
+            self.frontend.norm = TimePooledNorm(self.frontend.norm, frame_pool)
 
         blocks = [SeparableBlock(n_bands, width)]
         for index in range(1, n_blocks):
@@ -75,6 +98,8 @@ class BandTCN(Model):
         self.emb = nn.Sequential(nn.Linear(2 * width, width), nn.BatchNorm1d(width))
         self.drop = nn.Dropout(drop)
         self.cls = nn.Linear(width, n_classes)
+        if weight_bits or ternary:
+            compress_weights(self, weight_bits, ternary, quantizer=quantizer)
 
     def forward(self, x):
         # Shape comments: default arguments, 4 s of audio.

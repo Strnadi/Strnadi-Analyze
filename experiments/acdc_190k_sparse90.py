@@ -1,0 +1,49 @@
+# %% [markdown]
+# # acdc_190k_sparse90
+#
+# Alternating compressed / decompressed training to 90 % zeros, 0.19 M network.
+#
+# **Question.** `lottery_190k_sparse90` keeps the dense accuracy with a tenth of the weights (96.83 %), but needs two trainings: the dense one that tells which weights to keep, then the sparse one. AC/DC alternates phases with the smallest weights at zero and phases in which all weights train (a tenth of the training each), and ends compressed: weights removed too early can return. Does it reach the lottery ticket in one training?
+#
+# **Differs from `merged_190k_tags` in:** the model class, `CompressedStrnadNet(sparse_method='acdc', sparsity=0.9)`. `checkpoint_from_epoch=22`.
+# Otherwise the same recipe and seed.
+#
+# **Status:** written 2026-12-02, not trained.
+#
+# Run from the repository root with `python -m experiments.acdc_190k_sparse90`.
+# Training writes to `$STRNADI_WS/runs/acdc_190k_sparse90/` (TensorBoard: `tb/` in every fold directory).
+
+# %% Imports
+import dataclasses
+
+from evaluation.report import plot_run, summarize_run
+from experiments.merged_190k_tags import settings as dense_settings  # the recipe of the 0.19 M run
+from model.strnadnet_compressed import CompressedStrnadNet
+from training.fit import cross_validate
+
+RUN = 'acdc_190k_sparse90'
+
+# %% Settings: the masks change until half of the training is over (epoch 20 of 40); no checkpoint is
+# kept and nothing stops the training before the averaged weights have settled after that
+settings = dataclasses.replace(dense_settings, checkpoint_from_epoch=22)
+
+
+# %% Model
+def make_model():
+    return CompressedStrnadNet(
+        sparse_method='acdc',
+        sparsity=0.9,
+        widths=(8, 16, 32, 64),
+        d=64,
+        emb_dim=64,
+        head='factorized',
+        drop=0.3,
+        element_frames=True,
+    )
+
+
+# %% Train: one model per fold (recording-grouped cross-validation), then evaluate
+if __name__ == '__main__':
+    cross_validate(RUN, make_model, settings)
+    summarize_run(RUN)
+    plot_run(RUN)
