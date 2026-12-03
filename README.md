@@ -84,6 +84,7 @@ python -m evaluation.explain_model <run>              # what the model looks at 
 python -m evaluation.element_sequences <run>          # decoded song elements (CTC models)
 python -m evaluation.embedding_map <run>              # 2-D map of held-out clip embeddings
 python -m evaluation.review_sheets <run>              # spectrogram sheets of disputed labels
+python -m evaluation.service_sheets model.onnx [--detector detector.onnx]   # spectrograms of annotated songs with the service's segments, elements and windows on them
 evaluation/research_session/post_eval.sh <run>                         # external test sets as well
 python -m serving.export_onnx <run_dir> model.onnx    # export + parity check (backend)
 python -m serving.export_onnx <run_dir> network.onnx --network-only   # the same model without its STFT: the service computes it once per scan
@@ -95,12 +96,17 @@ python -m tests.check_tflite_export                   # the same path on small u
 python -m serving.export_compact <model.pt> one_file.onnx --detector <detector.pt> --round-bits 8 --advance-seconds 0.4
                                                       # detector and classifier in one small graph that reuses its spectrogram frames; the service runs it as MODEL_PATH (no DETECTOR_PATH)
 python -m tests.check_serving_one_file one_file.onnx <classifier.onnx> <detector.onnx>   # ... and answers as the two graphs side by side
+python -m tools.fit_tree_readout <run>                # the tree of species and classes read out of a finished network's embedding (export: --tree-readout)
+python -m tools.fit_temperature <run>                 # one number that makes the class probabilities honest (export: --temperature 0.7)
 docker compose up --build                             # service on :8000 (POST /classify)
+STRNADI_VOTING=curve docker compose up                # ... with every frame of the attention voting for a song, not only its peak (serving/scan.py)
+STRNADI_REQUIRE_ELEMENTS=1 docker compose up          # ... reporting a song only where the tag track holds an element of it
 ```
 
 Deploying the service: the image takes its models from ONNX files in the repository directory
 (they are not in git). Name them in a `.env` file next to `docker-compose.yml`
-(`STRNADI_MODEL=...`, and optionally `STRNADI_DETECTOR=...` for the detector gate), then run
+(`STRNADI_MODEL=...`, and optionally `STRNADI_DETECTOR=...` for the detector gate and
+`STRNADI_VOTING=curve` for curve voting), then run
 `./update-scr.sh`, which pulls, rebuilds and restarts the container. `GET /health` answers once
 the model is loaded.
 

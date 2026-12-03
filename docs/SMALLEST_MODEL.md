@@ -467,9 +467,9 @@ the network through the same export (CPU time of the thread, in alternation):
 | Change | Multiply-adds of the network | Time of one window | |
 |---|---|---|---|
 | the first stage depthwise-separable too (`separable='all'`) | 35.7 to 24.5 M | 0.91 to 1.03 x | `efficient_33k`: no time gained in this runtime, which says nothing about a phone's or about accuracy |
-| ReLU for SiLU everywhere (`activation='relu'`) | the same | 0.86 to 0.94 x | `efficient_34k_relu` |
+| ReLU for SiLU everywhere (`activation='relu'`) | the same | 0.86 to 0.94 x | `efficient_34k_relu`: trained, loses 0.6 points (below) |
 | ReLU in the stem and the first stage only, 3 of 14 activations (`activation='relu_early'`) | the same | 0.88 to 1.00 x | `efficient_34k_relu_early` |
-| a frame every 20 ms: 200 frames, the stem still halves them, so the frame series keeps its 40 ms | 27.4 M, and half the spectrogram | 0.56 to 0.63 x | `efficient_34k_hop20`: trained, loses about 0.3 points (below) |
+| a frame every 20 ms: 200 frames, the stem still halves them, so the frame series keeps its 40 ms | 27.4 M, and half the spectrogram | 0.56 to 0.63 x | `efficient_34k_hop20`: three seeds, -0.22 points [-0.50, +0.05] (below) |
 | one time step, 40 ms: a frame of 64 ms every 40 ms, no layer strides in time | 27.4 M, and a quarter of the frames | 0.49 x | `merged_34k_tags_tree_step40`: trained, loses half a point (below) |
 
 The ranges are repeated runs on a busy machine: differences of five hundredths are noise, so
@@ -510,6 +510,22 @@ their onsets hold (class from the tags 92.8 %, onsets 94.9 % within 0.1 s, 18 ms
 and 40 ms giving 97.0, 96.75 and 96.55 % the time step has a price that grows with it; 20 ms
 is at the edge of what one seed can tell from nothing, and two more seeds would decide whether
 0.6 times the time is worth about 0.3 points. It is not taken as free.
+
+The two further seeds: 96.66 and 97.03 %, so 96.81 +- 0.15 % for the three against
+97.03 +- 0.15 % for the three of `efficient_34k`: -0.22 points [-0.50, +0.05] on the same clips,
+the recordings resampled, and -0.15 [-0.47, +0.16] against the three of the 0.19 M network
+(macro-F1 91.6 against 92.4 and 92.3). That is inside the rule (not worse than about 0.3) and
+not free: a fifth of a point, at most half, for 0.6 times the time of one window in ONNX
+Runtime and about a third in a TFLite build. It is the fast variant, for where the spectrogram
+is what the device cannot afford. Before it could ship it needs what `efficient_34k` has: a
+detector on its frames (`detector_shared_w16` reads every second 10 ms frame, there are none
+here), an all-data model, the songs of whole recordings and the audio made worse (section 15).
+
+ReLU in place of every SiLU is not free either, and more clearly (`efficient_34k_relu`, one
+seed): 96.47 %, -0.70 [-1.15, -0.25] against the same seed of `efficient_34k` and -0.57 [-0.96,
+-0.18] against its three. A tenth of the time in ONNX Runtime (a quarter of the network's in a
+TFLite build) for more than half a point. `efficient_34k_relu_early`, three of the fourteen
+activations, is the part of it still to be tried.
 
 The streaming graph (section 8) recomputes a ninth of the STFT; there the stem and the first
 stage are about half of what is left, and the two changes that touch them weigh more.
@@ -671,6 +687,10 @@ segment on the song for 98.9 and 99.1 % of 658 clips of 3.5 s and for 98.6 and 9
 clips of 4 s, with the right label on 98.8 to 98.9 % of those; 95 % of 220 clips cut between
 songs get no segment.
 
+(These rows are the service as it was on 2026-12-03 in the morning. Since then it gives one
+segment to a song, which lifts the right labels of every row to 99 %, and it can let the whole
+attention curve vote: section 15 has the same table after both.)
+
 So the rounding and the one file cost nothing: the three files stand where the unrounded
 network stands. What the table also shows is the network against the larger one in the
 service: three songs of 627 fewer with a segment and two to four fewer right labels. That is
@@ -721,6 +741,12 @@ more than five thousand weights (onsets 95.8 % within 0.1 s; class from the tags
 recordings 99.8 % of the songs found, 98.6 % of those labelled right, behind the detector the
 same).
 
+What the small network costs, as far as it has been found (section 15): complete BhBl songs
+are recalled four to five points less often on the audited clips (three or four of 79), two
+more half-second fragments in 627 songs go without a segment, and badly damaged audio (MP3 at
+32 kbit/s, noise as loud as the song) costs it one to two points more than the large network.
+Under what a phone ordinarily does to audio the two stand together.
+
 Not done: the rungs still training (the table above); the all-data model and whole-recording
 check of anything below `efficient_34k`; the second and third seeds of the single-seed rows; the
 patch-transformer design (`ending_patch_transformer`, paused at epoch 13 of 40: about 100 minutes
@@ -742,10 +768,15 @@ probes on our own spectrogram.
 | Bird-MAE | 88.57 % | 94.48 +- 0.36 % | 83.1 | 69 / 47 % |
 | AudioProtoPNet | 91.63 % | 94.33 +- 0.06 % | 82.8 | 78 / 32 % |
 | ConvNeXt-BirdSet | 90.96 % | 94.05 +- 0.09 % | 85.6 | 81 / 57 % |
+| Dasheng | 77.34 % | 92.11 +- 0.12 % | 78.6 | 66 / 43 % |
+| AST | 86.29 % | 91.50 +- 0.11 % | 73.9 | 54 / 29 % |
 | BEATs | 85.49 % | 91.19 +- 0.19 % | 75.7 | 55 / 28 % |
+| BirdAVES | 79.93 % | 91.03 +- 0.03 % | 77.4 | 62 / 41 % |
+| EAT | 81.35 % | 90.48 +- 0.20 % | 69.2 | 50 / 33 % |
 | `logmel` (no encoder) | 66.89 % | 88.22 +- 0.21 % | 65.8 | 53 / 8 % |
 
-BirdAVES, EAT, Dasheng and AST: being probed.
+BirdAVES, EAT and Dasheng have frames of 20 ms; their series were averaged to about 100 frames
+per clip before the temporal probe, the frame rate of the others.
 
 The birdsong encoders put the temporal probe six points above the plain spectrogram and a
 linear probe twenty points above it: they know a good deal about this task before seeing it.
@@ -920,9 +951,396 @@ window vote for the end of what its element tags mark, in place of the peak of i
 finds 80 to 82 % of the songs with any of the three models (nine recordings), so that would be
 a piece of work on the service of its own.
 
-Still open: a way for the service to find songs that does not lean on the attention, which
-would make the tree-trained network usable; the read-out for the second and third seed of
+Section 15 has what came of that: the service can let the whole attention curve vote instead
+of its peak, and the tree-trained network then finds 99.5 % of the songs.
+
+Still open: the read-out for the second and third seed of
 `efficient_34k`; the variants of section "Where the time goes"
 still to be trained (20 ms frames, ReLU, a separable first stage), now on `efficient_34k`
 itself so that one that holds can be shipped. Not pursued: further seeds and the pruned half
 of the tree-trained model.
+
+## 15. After the second merge: what else was checked and tried
+
+`efficient_34k` equals the 0.19 M network in accuracy. This section asks where else the two
+could differ, and collects what was tried around the model that ships. Everything here is on
+the held-out predictions and the all-data models that exist; nothing was retrained.
+
+### How a window votes: the whole attention curve (`serving/scan.py`, `SONG_VOTING=curve`)
+
+Section 14 ended on the service finding songs with a by-product: every window casts one vote
+at the moment its temporal attention is highest, and a network trained with another objective
+points less sharply. The rest of the curve was being thrown away. With curve voting every
+frame of a window votes for its own moment with its share of the attention. Windows that
+agree only roughly still add up, a window that looks at two seconds at once spreads its vote
+thin instead of putting all of it on one frame, and an attention that sits in a single frame
+gives exactly the old rule (`tests/check_serving_logic.py` checks that to the last digit). A
+song's vote is then spread over the width of the attention, so it needs less of it than a
+pile of single votes: three quarters (`serving.scan.CURVE_VOTE`), the largest of the shares
+tried at which none of the three models loses a song.
+
+The all-data models on the 26 whole recordings of the held-out males (663 annotated songs, 143
+minutes, a window every 0.4 s, no detector in front), with the recordings resampled for the
+intervals:
+
+| | Songs found | Of those, labelled right | Detections on no annotated song, per minute |
+|---|---|---|---|
+| `merged_190k_tags`, peak | 99.7 % | 99.2 % | 1.40 |
+| `merged_190k_tags`, curve | 99.7 % (+0.0) | 99.4 % (+0.2, 0.0 to +0.5) | 1.25 (-0.15, -0.27 to -0.04) |
+| `efficient_34k`, peak | 99.2 % | 99.2 % | 1.48 |
+| `efficient_34k`, curve | 99.8 % (+0.6, +0.1 to +1.3) | 99.4 % (+0.2, 0.0 to +0.5) | 1.16 (-0.31, -0.48 to -0.17) |
+| `merged_34k_tags_tree`, peak | 97.3 % | 98.3 % | 1.99 |
+| `merged_34k_tags_tree`, curve | 99.5 % (+2.3, +0.5 to +4.6) | 98.5 % (+0.2, -0.3 to +0.8) | 1.30 (-0.69, -1.03 to -0.40) |
+
+Nothing is lost with any of the three, and the more a model's attention wanders the more it
+gains: the network with the tree trained in, which section 14 set aside because it found only
+97 to 98 % of the songs, finds 99.5 % of them. The share was chosen on these recordings; chosen
+on one half of them and read on the other it comes out between 0.75 and 1.15 for every model
+and half, and the songs found are then 99.5 % (0.19 M), 99.8 % (34 k) and 99.1 % (tree).
+
+The detections beside the annotated songs are not all errors: the annotation holds the songs
+of the focal male, and other males sing in the background. A second model is a rough judge of
+which is which. Of the 206 such detections of `efficient_34k` under the peak rule, the 0.19 M
+network has a detection within 0.8 s for 125 and none for 81. Curve voting keeps 88 % of the
+first kind and 48 % of the second. So most of what it drops is what a second model does not
+hear either, and it also drops about a tenth of the faint songs both hear: whoever wants every
+distant song can lower the share (at 0.6 of the vote: 92 and 62 %).
+
+Through the service itself, behind its detector and with one segment to a song (the next
+part), on 25 of those recordings (627 annotated songs) and on clips cut from them:
+
+| | Songs with a segment | Of those, right label | Segments on no annotated song, per minute | Clips of 4.4 to 8 s with a segment on their song |
+|---|---|---|---|---|
+| `merged_190k_tags` behind the 8 k detector, peak | 99.5 % | 99.0 % | 1.18 | 99.1 to 99.5 % |
+| the same, curve | 99.5 % | 99.0 % | 1.09 | 99.5 % (at 0.9 of the vote) |
+| `efficient_34k` in one file (8 bits, tree), peak | 98.9 % | 98.9 % | 1.21 | 94.5 to 98.2 % |
+| the same, curve | 98.7 % | 99.0 % | 0.97 | 99.1 % |
+
+Where it helps most is the clip a little longer than a window, two to eleven windows, in which
+few windows can agree: the 34 k network put a segment on the song of 94.5 % of the clips of
+4.8 s and puts one on 99.1 %, with the label right as often (98.2 to 98.6 %). With the whole
+vote needed instead of three quarters those clips are at 97.7 to 98.2 % and the recordings at
+0.78 segments per minute beside the songs instead of 0.97: the share trades the one for the
+other, and the clips are what the service is mostly sent. On the recordings the small network
+has a segment for one song fewer than with the peak rule. Looked at
+(`evaluation/service_sheets.py`), its eight songs "without a segment" are an annotation 20 s
+long, four phrases the service did report, each with a segment shorter than half of the box
+drawn around it, and three fragments of two to four syllables, half a second long, which it
+does miss; the peak rule catches one of the three.
+
+It is an option of the service, off by default: `SONG_VOTING=curve` (`serving/app.py`;
+`STRNADI_VOTING=curve` in the `.env` of `docker-compose.yml`), `SongClassifier(voting='curve')`. A clip of one window, the service's most common input, is
+answered without any vote and is not touched by it.
+
+**A coarser scan.** The same scans thinned to every second window, a window every 0.8 s, find
+the same songs: 99.7 to 99.8 % with the 0.19 M and the 34 k network under either rule (99.5 %
+for the tree-trained one under curve voting), with the label right for 99.1 % instead of 99.4 %
+(curve) because fewer windows are averaged; every 1.2 s loses half a point to a point of the
+songs. Half the windows is half the runs of the detector and of the classifier, about a fifth
+of the time of a streaming graph where nobody sings and nearly half where somebody does. The
+service scans every 0.4 s and the streaming graphs are exported for that step
+(`--advance-seconds 0.4`); this is measured on the scans only, with the tolerance around a
+song widened by half a step, and not built.
+
+### One song, one segment, and the window to cut (`serving/pipeline.py`)
+
+A report from use: cut-outs of songs that hold half a song, the window ending in the middle of
+the phrase, the segment labelled "Unfinished". The numbers of the tests did not show why;
+the spectrograms did (`figs/service_songs_window_from_ending_cuts.png`,
+`figs/service_one_song_one_segment_190k.png`: the annotated song, every segment near it with
+its label and its voted ending, its elements, and two ways of placing a 4 s window).
+
+**Two segments for one song, the wrong one carrying it.** Windows that hold only the first
+second or two of a song see a song without an ending. They vote, as "Unfinished", for a moment
+early in the song or just before it, beside the windows that hold all of it and vote at its
+end. The service gave each detection the nearest tagged song in the order of time, so the early
+one took the song's elements and its measured interval, and the right one was left as a second
+segment with a fixed span. With the model in use behind its detector, 25 of 625 annotated
+songs had two segments, and for 10 the segment with the elements said "Unfinished" over
+elements that spell "phrase B L" while the other one said BhBl: ten of the service's sixteen
+wrong labels on these recordings. Now a tagged song belongs to the detection nearest its end,
+where the attention of a window that holds the whole song peaks, and other detections inside
+the same tagged song are that song seen cut and are not reported (unless the tagged "song" is
+longer than 3.5 s: then it is two songs the tags ran together, and both stay). Through the
+service, 25 held-out recordings, 627 annotated songs:
+
+| | Songs with a segment | Of those, right label | Segments on no annotated song, per minute |
+|---|---|---|---|
+| `merged_190k_tags` behind the 8 k detector, before | 99.5 % | 97.4 % (16 wrong) | 1.26 |
+| the same, one segment to a song | 99.5 % | 99.0 % (6 wrong) | 1.18 |
+| `efficient_34k` in one file (8 bits, tree), before | 98.9 % | 97.1 % (18 wrong) | 1.32 |
+| the same, one segment to a song | 98.9 % | 98.9 % (7 wrong) | 1.21 |
+| the same with curve voting, before and after | 98.7 % | 98.1 % to 99.0 % (12 to 6 wrong) | 1.07 to 0.97 |
+
+No song is lost and no network is touched. `tests/check_serving_elements.py` holds the rule on
+scripted detections; `tests/check_serving_logic.py` is unchanged by it.
+
+What is still counted as wrong, looked at (`python -m evaluation.service_sheets`, which draws
+such sheets for any graph; the 0.19 M network behind its detector). Of the six songs with
+another label than the annotation, one is annotated unfinished and is a complete BhBl to the
+eye, phrase, B and a clear low whistle, as the service says; in three or four the low whistle
+is covered by another bird, barely there or cut short, and the service says "Unfinished" or
+"Unknown". Of the three annotated songs without a segment, one is an annotation 20 s long,
+one a fragment of two syllables, and one a box of 3 s around a phrase of 1 s that the service
+did report, with a segment that covers less than half of the box. The seventeen songs that
+still have a second segment near them have it before the song: a distant Yellowhammer that
+is really there, another species' trill tagged as a phrase, or a detection without elements.
+
+**A segment the tags show nothing for.** What is left beside a song after that is, in the
+pictures, an "Unfinished" segment just before it with no element at all: the same cut view,
+its vote put on some other sound. After the change 25 of the 787 segments of the 0.19 M
+network have no tagged element (29 of 787 and 14 of 752 for the 34 k network with peak and
+curve voting), half of them within a second and a half of an annotated song, and one of them
+(none for the 34 k network) is an annotated song. `REQUIRE_ELEMENTS=1`
+(`SongClassifier(require_elements=True)`) reports a song only where the tag track holds at
+least one of its elements. Off by default: it removes segments that are reported today. With
+it and curve voting the 34 k file has 0.86 segments per minute beside the annotated songs
+instead of 0.97, the same songs and labels (98.7 and 99.0 %), and the same clips (99.1 % with a
+segment on their song at every length, 95.5 % of the clips between songs without one).
+
+After these changes every service test ran again on the real graphs, with the defaults and
+with curve voting and `REQUIRE_ELEMENTS` together: `tests/check_serving_one_file.py` (the
+one-file graph at 8 and at 5 bits against the two graphs: the same segments, labels, element
+sequences and windows classified on recordings, on 384 clips of 64 lengths and on silence, a
+click, NaN and noise), `tests/check_serving.py` (33 awkward inputs) and
+`tests/check_service_http.py` (17 uploads, three unreadable ones) for the 34 k file with and
+without the tree and for the 0.19 M network behind its detector; `tests/check_serving_logic.py`
+with both ways of voting and `tests/check_serving_elements.py` without a model.
+
+**The window to cut.** A window placed from the song's ending alone (3.2 s before it, 0.8 s
+after) held the whole annotated song for 93 to 94 % of the songs, and for 96 to 97 % once the
+ending is that of the right detection; with at least 0.2 s to spare on both sides for 70 %.
+A window placed on the middle of the measured song holds it for 98.4 to 98.9 %, with 0.2 s to
+spare for 96 %, the song 0.09 to 0.10 s off the middle at the median: the annotated songs
+are 2.2 s long at the median and under 3.25 s for 99 of 100. Every segment now carries that
+window (`"window": [start, end]`, `serving.scan.centred_window`; near an end of the recording
+it is moved inside), and two marks, `cutAtStart` and `cutAtEnd`: the song's first element is
+running when the recording starts, or its last when it ends. A clip that slices a song is
+then not the same answer as an unfinished song. The songs the centred window still misses
+(seven of 620, `figs/service_songs_centred_window_misses.png`) are those where the tags run a
+distant male's phrase, or another bird's trill, into the phrase of the song, so that the
+measured song is four seconds long and more: a matter of the tags, not of the placement.
+
+**Where a song starts** (`figs/service_song_starts.png`). Counted against the annotation, the
+reported segments start 0.1 to 0.16 s late at the median and hold the whole annotated song
+for a fifth to a third of the songs. Looked at, twelve songs drawn at random: in about ten the
+reported start is on the first visible syllable and the ornithologists' box starts before it,
+by up to 0.6 s; in two a faint first syllable or two are left out. The phrase is taken to
+start where its probability crosses 0.8. At 0.5 the faint ones are in, and the start is level
+with the annotation at the median (later than 0.3 s for 8 % instead of 27 %, earlier than
+0.2 s for 15 % instead of 1 %); at 0.2 it wanders into other birds. Left as it is: the window
+has room for it, and the count against generous boxes is not a reason to move it.
+
+### The small network against the large one, beyond accuracy
+
+From the held-out predictions of three seeds each (`runs/<run>/oof.csv`):
+
+| | `merged_190k_tags` | `efficient_34k` |
+|---|---|---|
+| Accuracy, three seeds | 97.16, 97.00, 96.72 % | 97.16, 97.11, 96.83 % |
+| macro-F1 | 92.9, 92.3, 91.8 | 92.5, 93.0, 91.8 |
+| Log-loss | 0.131, 0.131, 0.138 | 0.129, 0.131, 0.139 |
+| Expected calibration error | 4.0, 4.1, 4.0 % | 4.0, 4.3, 4.1 % |
+| Accuracy on the 90 % of clips it is surest of | 99.04, 99.10, 98.95 % | 99.07, 99.17, 98.86 % |
+| Phone recordings (391 clips); archive recordings (3,206), first seed | 98.2; 97.0 % | 98.2; 97.0 % |
+| Recall of BhBl (79 clips) | 91.1, 92.4, 89.9 % | 83.5, 89.9, 86.1 % |
+| Recall of BlBh (63 clips) | 76.2, 81.0, 74.6 % | 82.5, 82.5, 81.0 % |
+| Recall of "no song" (64 clips) | 84.4, 81.2, 82.8 % | 85.9, 87.5, 85.9 % |
+
+The two are the same in everything that is measured on all clips: how sure they are, how well
+that sureness sorts right from wrong, and where the recordings come from. They differ in the
+rare classes, and in opposite directions. Over the three seeds, with the recordings
+resampled, the small network recalls BhBl 4.6 points less often (-9.7 to -0.4), BlBh 4.8
+points more often (+1.1 to +9.5) and "no song" 3.6 points more often (-0.5 to +8.3). In
+clips that is three or four of 79, 63 and 64; the complete BhBl songs it misses it calls
+unfinished (29 of 237 answers over the three seeds, against 18). Along the whole ladder
+of section 10 the recall of BhBl is 91 % on average from 88 thousand weights up (nine runs),
+88 % between 30 and 50 thousand (sixteen runs) and 86 % at 25 thousand and below (nine runs),
+one clip being 1.3 points: it is the size and not this network, and it is small. Two of the
+six flagged clips nobody has audited yet are BhBl clips that the models call unfinished
+(`F000882.wav.1.wav`, `F001381.wav.12.wav`), so a part of it may be the labels.
+
+A second, much larger look at the same question has no labels and needs none. The seven
+passive recorders held out of everything (`data/jcu_test.csv`: 12,876 songs BirdNET found, at
+a site where only BhBl is sung) make every BC, BE, BlBh or XB answer a wrong one:
+
+| All-data model | Wrong dialect | Answers BhBl; unfinished; no song |
+|---|---|---|
+| `merged_190k_tags` | 0.35 % (0.21 to 0.50) | 19.2; 77.1; 3.3 % |
+| `efficient_34k` | 0.26 % (0.14 to 0.41) | 19.4; 76.9; 3.5 % |
+| `merged_34k_tags_tree` | 0.41 % (0.27 to 0.57) | 19.5; 76.3; 3.8 % |
+
+The small network gives the answer of the large one for 98.15 % of these songs, and where one
+of them hears a complete song and the other does not, it is as often the one as the other
+(0.68 and 0.73 % of the songs). Far from the microphone, on recorders neither has heard, the
+small network does not call fewer songs complete than the large one.
+
+**The audio made worse.** `evaluation/stress_test.py` had never been run on the small
+network. The held-out clips degraded in ways a forest, a phone and a file format do, every
+fold model on its own clips; in brackets the difference to the 0.19 M network with the
+recordings resampled:
+
+| | `merged_190k_tags` | `efficient_34k` | its second seed | `merged_34k_tags_tree` |
+|---|---|---|---|---|
+| clean | 97.16 % | 97.16 % | 97.11 % | 97.03 % |
+| a click four times the peak | 96.80 % | 96.55 % (-0.8 to +0.3) | 96.80 % | 96.50 % |
+| rumble below 300 Hz, 20 dB over the signal | 97.19 % | 97.03 % (-0.6 to +0.3) | 97.03 % | 96.89 % |
+| quiet: the peak 40 dB under full scale, 16 bits | 96.97 % | 97.00 % (-0.4 to +0.5) | 96.91 % | 96.91 % |
+| reverberation of 0.5 s | 96.30 % | 96.39 % (-0.4 to +0.6) | 96.08 % | 95.94 % |
+| AAC, 64 kbit/s | 96.83 % | 96.94 % (-0.4 to +0.6) | 97.00 % | 96.75 % |
+| AAC, 32 kbit/s | 96.22 % | 96.39 % (-0.4 to +0.7) | 96.11 % | 96.16 % |
+| MP3, 64 kbit/s | 96.89 % | 96.69 % (-0.7 to +0.3) | 96.52 % | 96.66 % |
+| nothing above 8 kHz (a 16 kHz microphone) | 95.77 % | 95.58 % (-0.7 to +0.3) | 95.61 % | 95.00 % (-1.3 to -0.2) |
+| Opus, 24 kbit/s | 95.75 % | 95.13 % (-1.1 to -0.2) | 94.94 % (-1.3 to -0.3) | 94.77 % (-1.5 to -0.4) |
+| MP3, 32 kbit/s | 92.44 % | 90.88 % (-2.3 to -0.8) | 91.05 % (-2.1 to -0.6) | 91.55 % (-1.6 to -0.2) |
+| clipped at 30 % of the peak | 87.07 % | 86.85 % (-0.6 to +0.2) | 86.77 % | 86.71 % |
+| pink noise in the song band, 15 dB under the song | 96.66 % | 96.30 % (-0.9 to +0.1) | 96.25 % (-0.9 to 0.0) | 95.86 % (-1.3 to -0.3) |
+| 10 dB | 95.00 % | 94.50 % (-1.0 to 0.0) | 94.41 % (-1.1 to -0.1) | 93.77 % (-1.7 to -0.8) |
+| 5 dB | 91.72 % | 91.21 % (-1.1 to +0.1) | 90.77 % (-1.5 to -0.4) | 89.80 % (-2.5 to -1.3) |
+| as loud as the song | 84.96 % | 84.04 % (-1.4 to -0.4) | 83.15 % (-2.4 to -1.2) | 82.29 % (-3.3 to -2.1) |
+
+Three readings. What a phone and a recorder ordinarily do to the audio, a click that fools the
+peak normalisation, rumble, a quiet recording, reverberation, AAC at either rate and MP3 at
+64 kbit/s, costs either network half a point or less, and the small one stands where the large
+one stands. Where the audio is damaged badly the small network gives up more: one and a half
+points more under MP3 at 32 kbit/s, two thirds of a point more under Opus at 24 kbit/s (which
+costs the large one a point and a half), a third to half a point more under noise 15 and 10 dB
+below the song and one to two points more when the noise is as loud as the song; the network
+with the tree trained in loses about twice as much under noise. This is the one place found
+where 34 thousand weights are fewer than 190 thousand (synthetic noise that none of them was
+trained on is a harder judge than the recordings they meet: on the passive recorders above,
+far and noisy, the two answer alike). And one weakness is common to all: hard clipping takes
+ten points from every network. With a 16 kHz microphone the endings between 6.5 and 9 kHz
+are partly gone; all lose a point and a half, and a complete song is given a wrong dialect for
+0.8 % of them by the large network and 1.1 % by the small one.
+
+### Honest probabilities: one temperature (`tools/fit_temperature.py`, `--temperature`)
+
+Both networks are less sure than they are right. They are trained with label smoothing and
+dropout, and on the held-out clips the most likely class has a mean probability of 93 % and
+is right 97 % of the time. One number mends that: probabilities = softmax(logits / T). It
+does not change which class is the most likely, so no label, no accuracy and no confusion
+matrix changes. Fitted on the held-out clips of four folds and read on the fifth:
+
+| | Temperature (per fold) | Calibration error, before and after | Log-loss, before and after |
+|---|---|---|---|
+| `merged_190k_tags` | 0.71 (0.70 to 0.72) | 4.04 to 0.38 % | 0.131 to 0.106 |
+| `efficient_34k` | 0.71 (0.70 to 0.73) | 3.95 to 0.50 % | 0.129 to 0.106 |
+| its second and third seed | 0.69; 0.71 | 4.31 to 0.31 %; 4.09 to 0.41 % | 0.131 to 0.104; 0.139 to 0.115 |
+| `efficient_16k` | 0.70 (0.68 to 0.71) | 4.62 to 0.79 % | 0.140 to 0.113 |
+
+The same 0.7 for every size, seed and fold: it is a property of the recipe, not of a model.
+The exports take it as `--temperature` (`serving/export_onnx.py`, `export_compact.py`,
+`export_tflite.py`; metadata and manifest `temperature`); without the option the graphs are
+byte for byte what they were. It has consequences in the service, because the probability is
+compared with thresholds there:
+
+- 98.6 % of the clips are then above the default `MIN_CONFIDENCE_PERCENT` of 60 instead of
+  97.6 %, and 97.7 % of those are right instead of 98.0 %: the threshold lets through what a
+  calibrated 0.6 should;
+- the songs of whole recordings stay (26 held-out recordings, 663 annotated songs, the scans
+  of `efficient_34k` with the probabilities of every window sharpened): 99.2 % found before
+  and after, the same labels, 1.41 instead of 1.48 detections per minute on no annotated song;
+- the probability the service reports for a song, the vote-weighted mean of its windows, is
+  95.2 % on average for labels that are right 99.2 % of the time, and 98.2 % with the
+  temperature (calibration error 4.1 to 1.2 %).
+
+Not applied to the exported files: it changes what the thresholds of the running service
+mean, which is a decision for whoever sets them.
+
+### Tried, and no gain
+
+- **Discounting the answer "unfinished" after training** (one number subtracted from its
+  logit, chosen for the best macro-F1 on four folds, read on the fifth), to give back the
+  complete BhBl songs: between nothing and -0.2 points for every seed of either network (for
+  the first seed of the 0.19 M network the chosen discount is zero). Every complete song won
+  back costs more of the 2,200 unfinished ones. The networks already sit where that trade is
+  best.
+- **The class head and the element tags as two opinions.** The tags alone name the class of
+  92.7 to 92.9 % of the clips (94.2 % in the 0.19 M network). Taking the tags' answer where the
+  head says "unfinished" and the tags spell a complete song loses 0.1 to 0.2 points; a small
+  fusion fitted across folds (the head's log-probabilities and, per tag, its highest and its
+  mean probability) loses 0.2 to 0.3 for the small network and gains 0.06 for the large one.
+  Where head and tags agree (94 % of the clips) the head is right 98 % of the time, where
+  they disagree 80 to 82 %; the head's own probability sorts the clips better than that
+  (98.6 % right on its surest 95 %).
+- **The tree read-out as a sign of doubt.** Sorting the clips by the cosine to the nearest
+  place of the tree, or by its margin to the second nearest, sorts right from wrong worse than
+  the head's probability does (mean error over all coverages 1.2 to 1.5 % against 0.42 %), and
+  adding it to the head's probability changes nothing (0.43 %). The head and the nearest place
+  name the same class on 98.7 % of the clips. The read-out is a way of looking at the
+  embedding, not a second classifier.
+- **Other settings of the read-out's fit** (how often rare classes are drawn, 300 to 2,000
+  steps, more weight decay, a larger learning rate, a hidden layer): species right 99.1 to
+  99.4 %, class right 96.1 to 96.8 %, the shipped setting among the best. Drawing every class
+  equally often reads the rare classes better (BhBl 85, BlBh 89, "no song" 88 %) and the
+  unfinished song worse (96.5 %), 96.4 % in all.
+
+### Three seeds of the 34 k network averaged
+
+Section 7 with this network: the mean of the probabilities of its three seeds is right for
+97.53 % of the held-out clips (macro-F1 93.3, log-loss 0.126), +0.36 points (-0.08 to +0.81)
+against one 0.19 M network and above three 0.19 M networks averaged (97.30 %); two seeds give
+the same 97.53 %. That is 102 thousand weights on one spectrogram, and the spectrogram is the
+larger half of the work of one of them. The all-data models of the second and third seed are
+queued (`efficient_34k:1:final`, `:2:final`); `serving/export_compact.py` takes the three and
+gives them one spectrogram.
+
+### The same weights on 24 kHz audio
+
+The network listens to 1.5 to 11 kHz. Audio sampled at 24 kHz holds that band, and a frame of
+768 samples every 240 is the same 32 ms every 10 ms with the same 31.25 Hz between bins, so
+the trained filterbank and network can be fed from three quarters of the samples. Without any
+retraining, on 600 held-out clips of `efficient_34k`: the same class on all 600. Taken from
+48 kHz with a 31-tap filter and every second sample, the way a phone would, the class
+probabilities change by 0.0001 (median), 0.003 (99th percentile) and at most 0.02; with a
+polyphase resampler from 32 kHz by 0.005 at the 99th percentile and 0.17 on one clip. The STFT
+of one window then takes 0.55 times the time of the convolution form at 32 kHz in ONNX
+Runtime and about three quarters of the two-stage form the compact graphs use, which needs a
+frame of b x b samples and does not exist for 768 (one thread, a busy machine). The STFT is half of the
+time of one window of this network, so this is worth about an eighth of it, and a phone that
+records at 48 kHz halves its rate instead of converting it to 32 kHz. Not built into the
+exports: the service and the tests assume 32 kHz throughout, and a TFLite build would need a
+filterbank on other bins, because its transform wants a power of two.
+
+### Who sings: does the network hold the individual?
+
+The Vizina annotation names the male of every song and a letter for his song type (2,266 songs
+of 55 males; the letters are per male, his repertoire of two to four types, not classes shared
+between males: 132 male-and-letter types). Could the embedding, or a tree level under the
+dialect, tell males apart? Measured on males the read-out never saw (five folds over males),
+by the question an observer would ask: is the nearest song from ANOTHER recording by the same
+male (22 males have songs in two or more recordings; by chance 13 %)?
+
+| What is compared | Untrained (cosine of mean and deviation over time) | A small head trained to pull a male's song type together |
+|---|---|---|
+| the frame series of `efficient_34k` (32 numbers per 40 ms) | 33 % | 57 % |
+| its feature map before the fold (64 channels x 8 bins) | 39 % | 69 % |
+| the log-mel spectrogram itself, pooled to the same 40 ms | 35 % | 76 % |
+
+The class embedding of 32 numbers alone gives 25 %. So the network trained for dialects holds
+little of the individual, and less the further in one looks: the same small head (17 thousand
+weights, supervised contrastive loss) reads the male better from the plain spectrogram than
+from anything the network has made of it. That is what the training asked for: a dialect is
+what the males of a region share. Told as pairs, same male or not across recordings, the
+equal error stays near 40 % for every row, because a male's two or three song types differ from
+each other as much as from another male's; he is recognised through a song type that
+recurs, not through a voice. What the head is asked to pull together matters accordingly: a
+male's song type 76 %, song types within one recording (no link across recordings at all)
+78 %, all songs of a male 61 %.
+
+A "who" output is therefore a branch of its own on the shared spectrogram, which is the larger
+half of the work, and not a read-out of the dialect embedding or a level of its tree.
+Measured with throw-away scripts, nothing of it is in the repository yet; a branch trained
+from scratch, from the dialect weights, and on the frozen first stage is being measured.
+
+### A schedule made for the large network
+
+The 40 epochs with early stopping were tuned on the 0.19 M network, whose folds keep the
+weights of epoch 20 to 23 (one fold of five: 35) and stop early. The folds of `efficient_34k`
+keep epoch 24 to 35 and four of the fifteen of its three seeds run to the end; those of
+`efficient_16k` keep epoch 31 to 35 and four of five run to the last epoch, where the learning
+rate has decayed to nothing. The
+smaller networks may be losing a part of what they lose to the schedule and not to their size.
+`efficient_34k_long` and `efficient_16k_long` (60 epochs, the same share of patience) are
+queued to find out.
