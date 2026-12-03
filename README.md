@@ -87,8 +87,14 @@ python -m evaluation.review_sheets <run>              # spectrogram sheets of di
 evaluation/research_session/post_eval.sh <run>                         # external test sets as well
 python -m serving.export_onnx <run_dir> model.onnx    # export + parity check (backend)
 python -m serving.export_onnx <run_dir> network.onnx --network-only   # the same model without its STFT: the service computes it once per scan
-python -m serving.export_tflite model.onnx            # phone build; needs onnx2tf + TensorFlow
-python -m tests.check_tflite <run_dir> model_tflite/*.tflite   # the same parity check for the phone build
+python -m serving.export_tflite <model.pt> model.tflite [--detector <detector.pt>] [--tree-readout tree_readout.pt] [--advance-seconds 0.4]
+                                                      # phone build: one TFLite file with entry points for the spectrogram, the detector and the classifier; needs onnx2tf + TensorFlow
+python -m tests.check_tflite <model.pt> model.tflite [--detector <detector.pt>] [--tree-readout tree_readout.pt] [--recording rec.npy]
+                                                      # every entry point of the phone build against PyTorch on real clips
+python -m tests.check_tflite_export                   # the same path on small untrained models, no data needed
+python -m serving.export_compact <model.pt> one_file.onnx --detector <detector.pt> --round-bits 8 --advance-seconds 0.4
+                                                      # detector and classifier in one small graph that reuses its spectrogram frames; the service runs it as MODEL_PATH (no DETECTOR_PATH)
+python -m tests.check_serving_one_file one_file.onnx <classifier.onnx> <detector.onnx>   # ... and answers as the two graphs side by side
 docker compose up --build                             # service on :8000 (POST /classify)
 ```
 

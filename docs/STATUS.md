@@ -28,7 +28,7 @@ The rest of this file is the state of 2026-11-23.
 | Static check | `tests/check_names.py` | 0 undefined names / broken imports |
 | Song events, weak and unlabelled tables | built from the real song index with `processing/song_events.py`, `build_weak_set.py`, `build_unlabeled.py` | identical to the research session's `song_events.parquet`, `weak_v5.csv` and `unlabeled_v4.csv` |
 | Loader repairs (padding, digital silence) | `processing/audio_repair.py` through `training.data.load_seg` against the research loader on 240 real windows | identical samples |
-| TFLite export | `serving/export_tflite.py` on `r2_s0/fold0`, then `tests/check_tflite.py` on 200 clips | float32 and float16: same class as PyTorch on every clip; int8: 99.5 % |
+| TFLite export | `serving/export_tflite.py` on `r2_s0/fold0`, then `tests/check_tflite.py` on 200 clips | float32 and float16: same class as PyTorch on every clip; int8: 99.5 %. (Recorded clips are never exactly silent: on digital silence the float16 file gives NaN, found 2026-12-03.) |
 
 ## Not run (written or moved; compiles; static check passes)
 
@@ -90,7 +90,10 @@ Found while rewriting `augment/` and `losses/`; none affects a finished result.
 - A recording -> observer table for observer-grouped folds.
 - Unpadded originals of the BirdNET-app clips (source shortcut, review item 11).
 - Full-integer (int8) quantisation with a calibration set, and latency on a real phone. The
-  float16 TFLite export exists and is checked (`serving/export_tflite.py`).
+  phone build is float32 (`serving/export_tflite.py`: one file with entry points for the
+  spectrogram, the detector and the classifier, checked against PyTorch by
+  `tests/check_tflite.py`). A float16 file must not be shipped: it gives NaN for digital
+  silence (`docs/SMALLEST_MODEL.md`, "The phone build").
 - A learned detector for the end of a song. The energy rule often stops at the B element; the
   1.1 s tail kept by `processing/song_events.py`, `serving/pipeline.py` and `model/ending_zoom.py`
   is a patch (research log 17.4).

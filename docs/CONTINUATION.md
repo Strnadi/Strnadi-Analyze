@@ -181,6 +181,8 @@ and checked against that session's own outputs (section 3c).
   `results/expert_audit.csv` (144 rows, with 121 clips cut at an edge).
 - **Phone export.** R2 converts to a 3.3 MB float16 TFLite file with the same predicted class as
   PyTorch on every test clip. Int8 (2.0 MB) changes 1.5 % of predictions and needs calibration.
+  (Superseded 2026-12-03: a float16 file gives NaN for digital silence, which no test clip is;
+  the phone build is float32, `serving/export_tflite.py`.)
 - **Production backend audit** (branch `main`, read only): the last windows of every recording are
   zero-padded; training peak-normalises but inference does not; `fullPredictions` in the API
   response is always empty (a consumed `zip`); windows sit on a fixed 0.5 s grid. Nothing was
@@ -396,7 +398,8 @@ comparison can be 5 folds x 3 seeds, and large pretrained encoders can be fine-t
    (`experiments/distill_function_matching.py`).
 6. **Detector and end-to-end.** A learned frame-level song detector; whole-recording evaluation;
    bird-level aggregation with abstention as the product metric.
-7. **Deploy.** ONNX for the backend and float16 TFLite for the phone, both with parity checks
+7. **Deploy.** ONNX for the backend and TFLite for the phone (float32: a float16 file gives NaN
+   for digital silence, see `serving/export_tflite.py`), both with parity checks
    (`serving/export_onnx.py`, `serving/export_tflite.py`, `tests/check_tflite.py`; verified on x86
    with R2). Still to do: latency on a real phone, full-integer quantisation with a calibration
    set, the service pipeline on phone recordings, conformal sets or per-class thresholds in place

@@ -24,7 +24,11 @@
 # series stays at 40 ms (the stem halves the time axis, the second stage no longer does);
 # `time_mask_width=5`, the same 100 ms of the spectrogram masked as before.
 #
-# **Status:** written 2026-12-03, not trained.
+# **Status:** trained 2026-12-03 (one seed, CPU): 96.75 % against 97.16 % for the same seed of
+# `efficient_34k` (-0.42 [-0.86, +0.00] on the same clips) and 97.03 +- 0.15 % for its three
+# seeds (-0.29 [-0.69, +0.09]). Between the 10 ms network and the 40 ms one (96.55 %); the tags
+# and their onsets hold. At the edge of the rule, not taken as free; two more seeds would
+# decide. No detector on these frames and no whole recordings yet.
 #
 # Run from the repository root with `python -m experiments.efficient_34k_hop20`.
 # Training writes to `$STRNADI_WS/runs/efficient_34k_hop20/` (TensorBoard: `tb/` in every fold directory).

@@ -469,7 +469,7 @@ the network through the same export (CPU time of the thread, in alternation):
 | the first stage depthwise-separable too (`separable='all'`) | 35.7 to 24.5 M | 0.91 to 1.03 x | `efficient_33k`: no time gained in this runtime, which says nothing about a phone's or about accuracy |
 | ReLU for SiLU everywhere (`activation='relu'`) | the same | 0.86 to 0.94 x | `efficient_34k_relu` |
 | ReLU in the stem and the first stage only, 3 of 14 activations (`activation='relu_early'`) | the same | 0.88 to 1.00 x | `efficient_34k_relu_early` |
-| a frame every 20 ms: 200 frames, the stem still halves them, so the frame series keeps its 40 ms | 27.4 M, and half the spectrogram | 0.56 to 0.63 x | `efficient_34k_hop20` |
+| a frame every 20 ms: 200 frames, the stem still halves them, so the frame series keeps its 40 ms | 27.4 M, and half the spectrogram | 0.56 to 0.63 x | `efficient_34k_hop20`: trained, loses about 0.3 points (below) |
 | one time step, 40 ms: a frame of 64 ms every 40 ms, no layer strides in time | 27.4 M, and a quarter of the frames | 0.49 x | `merged_34k_tags_tree_step40`: trained, loses half a point (below) |
 
 The ranges are repeated runs on a busy machine: differences of five hundredths are noise, so
@@ -500,8 +500,16 @@ time step is everything read per frame: the onsets of the terminal elements (95.
 0.1 s, median error 20 ms; 95.6 % and 19 ms before), the class read from the tags alone (92.7
 against 92.4 %) and the tree (the same places, species right 99.2 %). So the decision of the
 dialect survives frames of 64 ms and the decision "is there an ending" does not: half the time
-of a window for half a point, which is a drop by this document's rule. A frame every 20 ms
-(`efficient_34k_hop20`) is the step in between.
+of a window for half a point, which is a drop by this document's rule.
+
+A frame every 20 ms is the step in between, and it lands in between
+(`efficient_34k_hop20`, one seed): 96.75 % against 97.16 % for the same seed of `efficient_34k`
+(-0.42 [-0.86, +0.00] on the same clips) and 97.03 +- 0.15 % for its three seeds (-0.29
+[-0.69, +0.09]). The 10 nearest neighbours fall a little (96.66 against 96.83 %), the tags and
+their onsets hold (class from the tags 92.8 %, onsets 94.9 % within 0.1 s, 18 ms). With 10, 20
+and 40 ms giving 97.0, 96.75 and 96.55 % the time step has a price that grows with it; 20 ms
+is at the edge of what one seed can tell from nothing, and two more seeds would decide whether
+0.6 times the time is worth about 0.3 points. It is not taken as free.
 
 The streaming graph (section 8) recomputes a ninth of the STFT; there the stem and the first
 stage are about half of what is left, and the two changes that touch them weigh more.
@@ -558,29 +566,63 @@ TFLite again, against the unchanged network with the convolution STFT:
 - At 10 ms frames the part before the network is still 70 to 80 % of the TFLite graph after
   the change: fewer frames are what a phone build needs most.
 
-**What a TFLite build is today, and is not.** It is a conversion of the ordinary ONNX export
-(`serving/export_tflite.py`) with a check on real clips (`tests/check_tflite.py`); the trained
-`efficient_34k` (all-data model, 400 clips, against the model as trained):
+### The phone build (`serving/export_tflite.py`)
 
-| File | Size | Largest change of a class probability | Same class |
-|---|---|---|---|
-| float32, STFT as convolutions | 3.02 MB | 0.008 | 400 of 400 |
-| float32, two-stage DFT | 0.81 MB | 0.0001 | 400 of 400 |
-| float16, two-stage DFT | 0.44 MB | 0.08 | 399 of 400 |
-| float16, STFT as convolutions | 1.54 MB | 0.05 | 400 of 400 |
-| weights as 8-bit integers (dynamic range) | 0.57 MB | 0.87 | 393 of 400 |
+Until 2026-12-03 a TFLite build was a conversion of the ordinary ONNX export and nothing of
+this document existed for it. It is now built on its own terms, in one command from the
+checkpoints, and has what the ONNX builds have:
 
-- The two-stage DFT is not only the faster form but the exact one: it gives the class
-  probabilities of a float64 FFT to 6e-8, where the convolution form is off by up to 0.008.
-  (The check used to compare a file with the convolution path and so blamed the better file;
-  its reference is now the model as trained.)
-- float16 is not free for a network this small, and the network is not why: its weights in
-  half precision move a probability by 0.002. The DFT tables in half precision move it by 0.06
-  to 0.11 and change the class of one clip in 400, in either form. A float16 build needs its
-  DFT tables kept in single precision; until then the float32 file is the one to use.
-- Everything else of this document exists for ONNX only: the 5-bit packed weights (the 72 kB
-  file), the detector in the same graph, the reuse of frames between windows, the integer
-  graph, the tree read-out. A phone build has none of them yet, and no phone has been timed.
+| | ONNX (`export_compact.py`) | TFLite (`export_tflite.py`) |
+|---|---|---|
+| Outputs | probs, emb, att, elements, atlas | the same |
+| Detector in front of the classifier | an `If` inside the graph | entry points of one file: `spectrogram`, `detect`, `classify_spectrogram`; the app skips the last when p_song is below the threshold |
+| Frames reused between windows | `previous_power` / `power_state` | `spectrogram_next(waveform, state)`: 44 of 400 frames computed |
+| The whole thing in one call | the ungated graph | `classify` |
+| Spectrogram | two-stage DFT, tables computed in the graph | TFLite's own FFT (RFFT2D): no tables, the model's STFT to 3e-6 |
+| File | 86 kB (8-bit packed weights) | 707 kB, float32 |
+| Checked against PyTorch | `--check-windows`, `--check-recording` | `tests/check_tflite.py` (real clips), `tests/check_tflite_export.py` (no data) |
+
+`export/strnadi_merged_34k.tflite` (with `strnadi_merged_34k.json`: labels, tags, the places of
+the tree, shapes, threshold, advance) is the model of section 11. On 400 clips and 150
+consecutive windows of a recording:
+
+- `classify` gives PyTorch's class on every clip and its tree place on every clip; the outputs
+  differ by at most 1e-4 (the convolution-STFT build before: up to 0.008);
+- `spectrogram` + `classify_spectrogram` give exactly what `classify` gives; `detect` makes the
+  PyTorch detector's decision on every clip (p_song within 1e-6);
+- `spectrogram_next` gives exactly the frames of `spectrogram` on every one of the 150 windows;
+- digital silence, a single click, noise at 1e-7 and a half-silent window give finite outputs
+  and PyTorch's class.
+
+CPU time on one thread (this machine, busy; XNNPACK): `classify` 20 ms; through
+`spectrogram_next` and `detect`, 3.7 ms for a window the detector rejects and 14 ms for one it
+passes; without the reuse of frames 13 and 23 ms. A phone has not been timed.
+
+What the build taught:
+
+- **There is no half-precision build, and the one recommended until now was wrong.** A float16
+  file gives NaN for digital silence, a click, or a window that is silent in part: the
+  normalisation takes log(band + 1e-8), and 1e-8 is zero in half precision. It agreed with
+  PyTorch on every recorded clip because a recording is never exactly silent; an app will send
+  silence. The checks now include such windows. The network's weights alone would bear half
+  precision (a class probability moves by 0.002); the STFT would not (its tables or its window
+  in half precision move a probability by 0.06 to 0.11), and a TFLite file is converted as a
+  whole.
+- **The STFT should be the runtime's own.** As converted convolutions it is 2.4 MB of kernels,
+  65 % of the time, and not the model's STFT (a probability moves by up to 0.008). As the
+  two-stage DFT it is exact and 281 kB of tables. Written with `tf.signal.rfft` it is exact,
+  34 kB, and takes the time of the two-stage DFT.
+- **The converter turns outputs around.** onnx2tf moves channels to the last axis and left the
+  element tags as (frames, tags). The exporter compares every converted output with ONNX
+  Runtime and restores the order of the ONNX graph, and stops if neither order agrees.
+- **Where the 707 kB are:** the mel filterbank (155 kB, stored once for both networks), the
+  frequency-coordinate map the converter folds into a full constant (205 kB), the classifier's
+  weights (137 kB) and the graphs of five entry points. Nothing is stored twice.
+
+Not done for the phone: 8-bit weights (the dynamic-range file of the old conversion changes
+the class of 7 clips in 400; full-integer quantisation needs calibration), a median that the
+XNNPACK delegate takes over (TFLite's top-k is a fifth of the network's time), and a
+measurement on a phone.
 
 ## 11. What to ship
 
@@ -593,9 +635,50 @@ weights, in one compact graph** (`runs/efficient_34k/final` with `tree_readout.p
 | `strnadi_compact_gated_merged_34k.onnx`, the two in one graph | 86 kB (63 kB gzipped) | 400 windows: the class of the unrounded model on every one; the gate closes on no window the classifier calls a song |
 | `strnadi_compact_stream_gated_merged_34k.onnx`, reusing the frames of the window before | 92 kB (64 kB) | 150 consecutive windows: the ordinary graph to 4e-7 |
 | `strnadi_compact_merged_34k.onnx`, without the detector | 66 kB (53 kB) | 400 windows: the class of the unrounded model on every one |
+| `strnadi_merged_34k.tflite` (+ `.json`), the phone build: entry points for the spectrogram (also from the frames of the window before), the detector and the classifier | 707 kB, float32 | 400 clips and 150 consecutive windows: every entry point as PyTorch (section "The phone build") |
 
-It is the smallest network for which nothing that was measured is lost, with every output the
-larger one has and one more:
+**The service runs these files as they are** (`serving/pipeline.py`, since 2026-12-03):
+MODEL_PATH is the one graph, no DETECTOR_PATH. A graph with the detector inside has an
+optional input `open` that runs the classifier whatever the detector says; with it the service
+keeps its gate (flagged windows and one on either side) and passes the spectrogram frames from
+window to window, its scan step being the 0.4 s the graphs were exported with. The same network
+at 5 bits is `strnadi_compact_stream_gated_efficient_34k.onnx` (77 kB) and at 8 bits without
+the tree `strnadi_compact_stream_gated_efficient_34k_8bit.onnx` (88 kB). Each of the three went
+through:
+
+- `tests/check_serving_logic.py`, without a model: 945 simulated recordings (every boundary
+  length, every pattern of detector answers over 1 to 6 windows, songs anywhere in 4 to 30 s)
+  answered through a stand-in one-file graph exactly as through a detector and a classifier,
+  the stand-in refusing a state that is not that of the window one step earlier;
+- `tests/check_serving_one_file.py`, real graphs: against the service with separately exported
+  graphs of the same rounded weights, the same segments, labels, element sequences and windows
+  classified on 5 recordings (149 segments), on 384 clips of 64 awkward lengths from one sample
+  to 7 s, and on silence, a click, a constant, NaN and full-scale noise; probabilities differ
+  by 1e-6;
+- `tests/check_serving.py` (33 awkward inputs), `tests/check_service_http.py` (17 uploads, no
+  5xx), `tests/check_service_on_clips.py` and `tests/check_service_on_recordings.py`:
+
+| Through the service: 25 held-out recordings, 627 annotated songs | Songs with a segment | Of those, right label | Segments on no annotated song, per minute | Windows the classifier saw |
+|---|---|---|---|---|
+| the model in use: `merged_190k_tags` behind the 8 k detector | 99.5 % | 97.4 % | 1.26 | 55 % |
+| `efficient_34k`, unrounded, behind `detector_shared_w16` (two graphs) | 99.0 % | 96.8 % | 1.34 | 55 % |
+| one file, 5-bit weights, frames reused | 99.0 % | 96.9 % | 1.39 | 55 % |
+| one file, 8-bit weights, frames reused | 98.9 % | 97.1 % | 1.32 | 55 % |
+| one file, 8-bit weights and the tree, frames reused | 98.9 % | 97.1 % | 1.32 | 55 % |
+
+On clips of one window, the service's most common input, the 5-bit and the 8-bit file put a
+segment on the song for 98.9 and 99.1 % of 658 clips of 3.5 s and for 98.6 and 98.3 % of 656
+clips of 4 s, with the right label on 98.8 to 98.9 % of those; 95 % of 220 clips cut between
+songs get no segment.
+
+So the rounding and the one file cost nothing: the three files stand where the unrounded
+network stands. What the table also shows is the network against the larger one in the
+service: three songs of 627 fewer with a segment and two to four fewer right labels. That is
+within what 627 songs can tell apart, and it is the number to look at before the smaller model
+replaces the larger one.
+
+It is the smallest network for which nothing that was measured on the clips is lost, with every
+output the larger one has and one more:
 
 | | The model in use (`merged_190k_tags`, ordinary export, 8 k detector) | `efficient_34k` with the tree read-out |
 |---|---|---|
