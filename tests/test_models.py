@@ -38,6 +38,37 @@ def test_stft_paths_agree():
     fe.stft.use_fft = False
     b = fe(WAVE)
     assert (a - b).abs().max() < 1e-3, float((a - b).abs().max())
+    for form in ('split', 'split_frames'):  # the two-stage DFT of the export, both layouts
+        fe.stft.dft = form
+        c = fe(WAVE)
+        assert (a - c).abs().max() < 1e-4, (form, float((a - c).abs().max()))
+
+
+def test_long_window_stft():
+    """A frame longer than the DFT (`StftPower(window=...)`, for a hop longer than n_fft): both
+    paths agree, and the bins are every second bin of the DFT of the whole frame."""
+    from layers.stft_power import StftPower
+
+    long_window = StftPower(1024, 1280, 48, 351, window=2048)
+    power = long_window(WAVE)
+    assert power.shape == (2, 303, 100)
+    long_window.use_fft = False
+    assert (long_window(WAVE) - power).abs().max() < 1e-3 * power.abs().max()
+    for form in ('split', 'split_frames'):
+        long_window.dft = form
+        assert (long_window(WAVE) - power).abs().max() < 1e-5 * power.abs().max(), form
+    whole_frame = StftPower(2048, 1280, 96, 702)(WAVE)[:, ::2]
+    assert (whole_frame - power).abs().max() < 1e-5 * power.abs().max()
+
+    # one time step from the spectrogram to the outputs: 100 frames everywhere
+    from model.strnadnet import StrnadNet
+
+    model = StrnadNet(
+        frontend={'hop': 1280, 'window': 2048}, stem_stride=(2, 1), time_strides=(1, 1, 1, 1),
+        separable=True, fold_profiles=2, **SMALL,
+    )  # fmt: skip
+    assert model.frontend(WAVE).shape == (2, 1, 128, 100)
+    assert model.train()(WAVE)['frames'].shape == (2, 32, 100)
 
 
 def test_mel_matches_librosa():
@@ -307,6 +338,109 @@ def test_causal_model_ignores_the_future():
     print(
         f'{"strnadnet_causal":24s} {count_params(model) / 1e6:6.2f} M params, look-ahead 0 samples'
     )
+
+
+SMALL = {'widths': (8, 16, 32, 64), 'd': 32, 'emb_dim': 32, 'n_temporal': 2, 'head': 'factorized',
+         'element_frames': True}  # fmt: skip
+
+
+def test_redesigned_network_has_fewer_weights_and_the_same_outputs():
+    """`separable` and `fold_profiles` change how many weights the body has, not what it gives."""
+    from model.strnadnet import StrnadNet
+
+    plain, redesigned = StrnadNet(**SMALL), StrnadNet(separable=True, fold_profiles=2, **SMALL)
+    assert count_params(redesigned) < 0.75 * count_params(plain)
+    expected, got = plain.train()(WAVE), redesigned.train()(WAVE)
+    assert {name: value.shape for name, value in got.items()} == {
+        name: value.shape for name, value in expected.items()
+    }
+    (got['logits'].logsumexp(1).sum() + got['element_logits'].sum()).backward()
+    assert _all_gradients_finite(redesigned)
+    print(
+        f'{"strnadnet, redesigned":24s} {count_params(redesigned) / 1e3:6.1f} k params '
+        f'(plain: {count_params(plain) / 1e3:.1f} k)'
+    )
+
+
+def test_tree_embedding():
+    """The tree of `model/strnadnet_atlas.py`: every class has a place, the unfinished song is
+    the Yellowhammer branch itself, and the loss is smallest when every clip is at its place."""
+    import torch.nn.functional as F
+
+    from config import CLASSES
+    from model.strnadnet_atlas import (
+        YELLOWHAMMER_BRANCH_CLASSES,
+        YELLOWHAMMER_BRANCHES,
+        StrnadNetAtlas,
+    )
+    from model.strnadnet_compressed import CompressedStrnadNet
+
+    kw = dict(separable=True, fold_profiles=2, **SMALL)
+    model = StrnadNetAtlas(tree=YELLOWHAMMER_BRANCHES, branch_classes=YELLOWHAMMER_BRANCH_CLASSES, **kw)  # fmt: skip
+    places = model.atlas_directions()
+    assert places.shape == (7, 32)  # six leaves and the centre of the Yellowhammer branch
+    assert torch.allclose(places.norm(dim=1), torch.ones(7), atol=1e-6)
+    assert sorted(model.leaf_of_class.tolist()) == list(range(7))  # one place per class
+
+    def place_of(name):
+        return places[model.leaf_of_class[CLASSES.index(name)]]
+
+    dialects = torch.stack([place_of(name) for name in ('BC', 'BE', 'BhBl', 'BlBh', 'XB')])
+    unfinished, no_song = place_of('Unfinished'), place_of('None')
+    assert torch.allclose(unfinished, F.normalize(dialects.mean(0), dim=0), atol=1e-6)
+    assert (dialects @ unfinished).min() > (dialects @ no_song).max()  # inside its species
+    assert unfinished @ no_song < (dialects @ unfinished).min()
+
+    # the loss: lowest with every clip at the place of its class; it reaches the leaves, also
+    # through the centre they define, and the embedding
+    classes = torch.arange(7)
+    at_home = places[model.leaf_of_class].detach()
+    assert model.atlas_loss(at_home, classes) < model.atlas_loss(at_home.roll(1, 0), classes)
+    out = model.train()(WAVE)
+    assert out['atlas_places'].shape == (6, 32)
+    only_unfinished = torch.full((2,), CLASSES.index('Unfinished'))
+    model.atlas_loss(out['emb'], only_unfinished).backward()
+    assert model.atlas.places.grad.abs().sum() > 0 and _all_gradients_finite(model)
+
+    # kept away from the attention: the same embedding, and no gradient into the frame weights
+    kept = StrnadNetAtlas(tree=YELLOWHAMMER_BRANCHES, branch_classes=YELLOWHAMMER_BRANCH_CLASSES,
+                          atlas_through_attention=False, **kw).train()  # fmt: skip
+    out = kept(WAVE)
+    assert torch.allclose(kept.atlas_embedding(out), out['emb'], atol=1e-6)
+    kept.atlas_loss(kept.atlas_embedding(out), only_unfinished).backward()
+    assert kept.pool.att.weight.grad is None and kept.emb[0].weight.grad.abs().sum() > 0
+    assert kept.stem[0].weight.grad.abs().sum() > 0
+
+    # the other reading (every class a leaf) and the prunable twin of the model
+    flat = StrnadNetAtlas(**kw)
+    assert flat.atlas_directions().shape == (7, 32) and not flat.branch_classes
+    twin = CompressedStrnadNet(atlas=True, **kw)
+    assert twin.place_names == model.place_names
+    assert torch.equal(twin.leaf_of_class, model.leaf_of_class)
+    assert twin.train()(WAVE)['atlas_places'].shape == (6, 32)
+    print(f'{"strnadnet_atlas":24s} {count_params(model) / 1e3:6.1f} k params, places: {", ".join(model.place_names)}')  # fmt: skip
+
+
+def test_tree_readout():
+    """The tree fitted on a finished network's embedding (`model/tree_readout.py`): it learns to
+    put separable clusters on their places, the unfinished song at the centre of the dialects."""
+    from config import CLASSES
+    from model.tree_readout import TreeReadout
+    from tools.fit_tree_readout import fit, read
+
+    generator = torch.Generator().manual_seed(0)
+    centres = torch.randn(len(CLASSES), 32, generator=generator)
+    class_index = torch.arange(len(CLASSES)).repeat(40)
+    embeddings = centres[class_index] + 0.3 * torch.randn(len(class_index), 32, generator=generator)
+    readout = fit(embeddings, class_index, steps=200)
+    assert isinstance(readout, TreeReadout) and readout(embeddings).shape == (len(class_index), 7)
+    result = read(readout, embeddings, class_index)
+    assert result['class_right'].mean() > 0.95 and result['species_right'].mean() > 0.95
+    places = readout.atlas_directions()
+    by_name = dict(zip([name.split('/')[-1] for name in readout.place_names], places))
+    dialects = torch.stack([by_name[name] for name in ('BC', 'BE', 'BhBl', 'BlBh', 'XB')])
+    assert (dialects @ by_name['Unfinished']).min() > 0.4  # the centre of its branch
+    assert (dialects @ by_name['None']).max() < 0.2  # another species
 
 
 if __name__ == '__main__':

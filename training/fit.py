@@ -705,6 +705,15 @@ class FoldTraining:
                 previous=previous,
             )
             loss = loss + settings.learned_places_weight * place_loss
+        if settings.atlas_weight > 0 and hasattr(self.model, 'atlas'):
+            is_hard = batch['kind'] == HARD_LABEL
+            if is_hard.any():
+                classes = batch['target'][is_hard].argmax(1)
+                embedding = self.model.atlas_embedding(outputs)
+                atlas_loss = self.model.atlas_loss(embedding[is_hard], classes)
+            else:  # nothing to pull, but the leaves are still kept in their bands
+                atlas_loss = self.model.atlas.apart_weight * self.model.atlas.separation()
+            loss = loss + settings.atlas_weight * atlas_loss
 
         # --- per-frame auxiliary targets
         if settings.frame_loss_weight > 0 and outputs.get('frame_logits') is not None:

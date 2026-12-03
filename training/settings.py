@@ -181,6 +181,9 @@ class TrainSettings:
     learned_places_weight: float = 0.0
     #: Largest cosine allowed between two class places (0.5: at least 60 degrees apart).
     learned_places_closest: float = 0.5
+    #: Weight of the tree-embedding loss (`losses.species_atlas.NestedAtlas`), for models that own
+    #: an atlas (`model/strnadnet_atlas.py`): species as clusters, their classes clusters inside.
+    atlas_weight: float = 0.0
     #: The element table of the CTC loss: 'relative' (the second whistle of BhBl / BlBh is `L` or
     #: `H`, lower or higher than the `B` before) or 'direct' (the whistles are `Bh` and `Bl`);
     #: `losses.element_ctc.GRAMMARS`.

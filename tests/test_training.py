@@ -26,6 +26,11 @@ from model.ending_zoom import EndingZoomNet  # noqa: E402
 from model.perch_mlp import PerchMLP  # noqa: E402
 from model.perch_temporal import PerchTemporal  # noqa: E402
 from model.strnadnet import StrnadNet  # noqa: E402
+from model.strnadnet_atlas import (  # noqa: E402
+    YELLOWHAMMER_BRANCH_CLASSES,
+    YELLOWHAMMER_BRANCHES,
+    StrnadNetAtlas,
+)
 from model.strnadnet_element_set import ElementSetStrnadNet  # noqa: E402
 from model.strnadnet_measure import MeasurementStrnadNet  # noqa: E402
 from training.checkpoint import load_model  # noqa: E402
@@ -181,6 +186,18 @@ def test_trainer_all_paths():
         lambda: StrnadNet(**TINY),
         tiny_settings(inner_validation_share=0.0, checkpoint_rule='last'),
     )
+    for through_attention in (True, False):  # the tree embedding, and kept away from the attention
+        train_and_check(
+            f'tree_embedding_{through_attention}',
+            lambda through_attention=through_attention: StrnadNetAtlas(
+                tree=YELLOWHAMMER_BRANCHES,
+                branch_classes=YELLOWHAMMER_BRANCH_CLASSES,
+                atlas_through_attention=through_attention,
+                head='factorized',
+                **TINY,
+            ),
+            tiny_settings(atlas_weight=0.5),
+        )
     train_and_check(
         'cosine_margin',
         lambda: StrnadNet(head='cosine', head_kw=dict(k=2), **TINY),

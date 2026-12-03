@@ -438,6 +438,39 @@ class NestedAtlas(nn.Module):
             total = total + self.stay_weight * moved.pow(2).sum(1).mean()
         return total
 
+    def places_with(self, inner=()):
+        """Unit directions (leaves + len(inner), dim): every leaf, then the CENTRE of every inner
+        node in `inner` (paths shorter than a leaf's): the mean direction of the leaves under it.
+        A class that is a whole branch, not a leaf of it (the Yellowhammer's unfinished song: a
+        Yellowhammer by definition, of no dialect), has its place there."""
+        places = F.normalize(self.places, dim=1)
+        centres = []
+        for path in inner:
+            under = [i for i, leaf in enumerate(self.paths) if leaf[: len(path)] == tuple(path)]
+            centres.append(F.normalize(places[under].mean(0), dim=0))
+        return torch.cat([places, torch.stack(centres)]) if centres else places
+
+    def place_loss(self, embedding, target, inner=(), scale=16.0, margin=0.2):
+        """Cosine-margin cross-entropy over the leaves and the centres of `inner` together, with
+        the leaves kept in their bands: a clip of a leaf class is pulled to its leaf and away
+        from the centre of its branch, a clip of a branch class to the centre and away from
+        every leaf.
+
+        Args:
+            embedding: (B, dim).
+            target: (B,) index into `places_with(inner)`.
+        """
+        places = self.places_with(inner)
+        cosines = F.normalize(embedding.float(), dim=1) @ places.T
+        one_hot = F.one_hot(target, len(places)).float()
+        total = F.cross_entropy(scale * (cosines - margin * one_hot), target)
+        total = total + self.apart_weight * self.separation()
+        kept = ~torch.isnan(self.previous).any(1)
+        if kept.any():
+            moved = F.normalize(self.places[kept], dim=1) - self.previous[kept]
+            total = total + self.stay_weight * moved.pow(2).sum(1).mean()
+        return total
+
     @torch.no_grad()
     def read(self, embedding, level=None):
         """The node every clip is nearest to at `level` (default: the leaves): (N,) indices into

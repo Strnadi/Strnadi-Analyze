@@ -41,11 +41,14 @@ are for.
 import os
 
 import torch
+import torch.nn as nn
 
 from config import workspace_path
 from layers.compressed_weight import SparseSchedule, compress_weights, compressible_modules
 from layers.quantized_activation import quantize_activations
+from losses.fixed_prototypes import fixed_prototypes
 from model.strnadnet import StrnadNet
+from model.strnadnet_atlas import YELLOWHAMMER_BRANCH_CLASSES, YELLOWHAMMER_BRANCHES, AtlasMixin
 
 
 def magnitude_masks(state, names, sparsity):
@@ -65,7 +68,7 @@ def magnitude_masks(state, names, sparsity):
     return {name: (trained(name).abs() > threshold).float() for name in names}
 
 
-class CompressedStrnadNet(StrnadNet):
+class CompressedStrnadNet(AtlasMixin, StrnadNet):
     """StrnadNet whose weights are compressed during training.
 
     Args:
@@ -79,6 +82,12 @@ class CompressedStrnadNet(StrnadNet):
         sparse_options: None or arguments of `layers.compressed_weight.SparseSchedule`.
         activation_bits: 0 (off) or the number of bits of the activations during training
             (`layers/quantized_activation.py`).
+        learned_places: True adds learned class places in the embedding, returned as `places`
+            (`losses/learned_places.py`; train with `learned_places_weight`).
+        atlas: True lays the embedding out as the Yellowhammer tree of
+            `model/strnadnet_atlas.py`, the unfinished song being the Yellowhammer branch itself;
+            'leaf': the unfinished song as a sixth leaf (train with `atlas_weight`).
+        atlas_through_attention: as in `model/strnadnet_atlas.py`.
         random_mask: True puts each layer's zeros at random positions (the control).
         **kw: the arguments of `StrnadNet`.
     """
@@ -95,6 +104,9 @@ class CompressedStrnadNet(StrnadNet):
         sparse_method=None,
         sparse_options=None,
         activation_bits=0,
+        learned_places=False,
+        atlas=False,
+        atlas_through_attention=True,
         **kw,
     ):
         super().__init__(n_classes=n_classes, **kw)
@@ -117,6 +129,19 @@ class CompressedStrnadNet(StrnadNet):
         )
         if activation_bits:
             quantize_activations(self, activation_bits)
+        if atlas:  # as `model/strnadnet_atlas.py`: the embedding laid out as a tree
+            if atlas == 'leaf':  # the unfinished song as a sixth leaf
+                self.add_atlas(through_attention=atlas_through_attention)
+            else:  # ... as the Yellowhammer branch itself
+                self.add_atlas(
+                    YELLOWHAMMER_BRANCHES,
+                    branch_classes=YELLOWHAMMER_BRANCH_CLASSES,
+                    through_attention=atlas_through_attention,
+                )
+        if learned_places:  # as `model/strnadnet_places.py`: class places that are parameters
+            emb_dim = self.emb[0].out_features
+            self.places = nn.Parameter(fixed_prototypes(emb_dim, n_classes).clone())
+            self.register_buffer('previous_places', torch.full((n_classes, emb_dim), float('nan')))
         self.schedule = None
         if sparse_method:
             self.schedule = SparseSchedule(self, sparse_method, sparsity, **(sparse_options or {}))
@@ -141,7 +166,12 @@ class CompressedStrnadNet(StrnadNet):
         if self.schedule is not None and not self.training:
             # once the schedule has ended: exactly the final share of zeros; before: as trained
             self.schedule.apply_target(finished=self.schedule_finished())
-        return super().forward(x)
+        outputs = super().forward(x)
+        if hasattr(self, 'places'):
+            outputs['places'] = self.places
+        if hasattr(self, 'atlas'):
+            outputs['atlas_places'] = self.atlas.places
+        return outputs
 
     def sparsity(self):
         """Share of the compressible weights that the masks hold at zero (in evaluation)."""
