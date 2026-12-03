@@ -25,6 +25,11 @@ Checked:
    before the recording does, in recordings of 4 s to 30 s; and nothing is found in a recording
    without a song.
 
+5. Everything with the gate on is repeated with ONE stand-in graph that holds the detector and
+   the classifier and keeps the frames of the window before (`serving/export_compact.py`): the
+   answer has to be the answer of the two graphs, identically, and the graph checks that it is
+   only handed the state of the window one scan step earlier.
+
 `check_answer` is also used on real answers (`tests/check_serving.py`).
 """
 
@@ -117,8 +122,8 @@ def check_answer(answer, n_samples, labels=CLASSES, tags=False):
 
 # ----------------------------------------------------------------------------- stand-ins
 class Named:
-    def __init__(self, name):
-        self.name = name
+    def __init__(self, name, shape=None):
+        self.name, self.shape = name, shape
 
 
 class NoMetadata:
@@ -230,23 +235,98 @@ class Detector(Classifier):
         return {'probs': probabilities, 'att': np.zeros(FRAMES), 'emb': np.zeros(8)}
 
 
+class OneFile(Classifier):
+    """Stand-in for a graph with the detector and the classifier inside that keeps the frames of
+    the window before (`serving/export_compact.py --detector --advance-seconds 0.4`).
+
+    It also checks how it is called: one window per call, and a state only together with the
+    window exactly one scan step after the window the state came from. The state it hands out
+    says which window it belongs to."""
+
+    outputs = ['p_song', 'classified', 'probs', 'emb', 'att', 'elements', 'power_state']
+    STATE = (1, 396, 303)
+
+    def __init__(self, recording, fires=None):
+        super().__init__(recording)
+        self.detector = Detector(recording, fires)
+        self.windows = 0  # calls; `calls` counts the windows the classifier ran on
+
+    def get_inputs(self):
+        return [
+            Named('waveform', [1, WIN]),
+            Named('previous_power', list(self.STATE)),
+            Named('fresh', []),
+            Named('open', []),
+        ]
+
+    def get_modelmeta(self):
+        metadata = NoMetadata()
+        metadata.custom_metadata_map = {'advance_samples': str(HOP), 'gate_threshold': '0.5'}
+        return metadata
+
+    def run(self, outputs, feed):
+        window = feed['waveform']
+        assert window.dtype == np.float32 and window.shape == (1, WIN), window.shape
+        assert (
+            feed['previous_power'].shape == self.STATE
+            and feed['previous_power'].dtype == np.float32
+        )
+        start = self.recording.start_of(window[0])
+        first_sample = int(round(start * SR))
+        if not bool(feed['fresh']):  # the state of the window one step earlier, and no other
+            came_from = int(round(float(feed['previous_power'][0, 0, 0]))) - 1
+            assert first_sample - came_from == HOP, (
+                'state of another window',
+                came_from,
+                first_sample,
+            )
+        self.windows += 1
+        p_none = self.detector.window(start)['probs'][CLASSES.index('None')]
+        classified = (1 - p_none >= 0.5) or bool(feed['open'])
+        if classified:
+            self.calls += 1
+            row = self.window(start)
+        else:  # the "nothing here" values of `serving/export_gated.py`
+            probabilities = np.zeros(len(CLASSES))
+            probabilities[CLASSES.index('None')] = 1.0
+            tags = np.zeros((len(song_elements.TAGS), FRAMES))
+            tags[0] = 1.0
+            row = {
+                'probs': probabilities,
+                'att': np.zeros(FRAMES),
+                'emb': np.zeros(8),
+                'elements': tags,
+            }
+        values = {name: value[None].astype(np.float32) for name, value in row.items()}
+        values['p_song'] = np.array([1 - p_none], np.float32)
+        values['classified'] = np.array(classified)
+        values['power_state'] = np.full(self.STATE, first_sample + 1, np.float32)
+        return [values[name] for name in outputs]
+
+
 def service(recording, gate=False, fires=None):
-    """`SongClassifier` on the stand-ins (its own constructor, with the sessions swapped)."""
+    """`SongClassifier` on the stand-ins (its own constructor, with the sessions swapped).
+    `gate`: False, True (a detector beside the classifier) or 'one file' (both in one graph)."""
     import onnxruntime
 
     from serving.pipeline import SongClassifier
 
     sessions = {'classifier': Classifier(recording), 'detector': Detector(recording, fires)}
+    if gate == 'one file':
+        sessions = {'classifier': OneFile(recording, fires)}
     real = onnxruntime.InferenceSession
     onnxruntime.InferenceSession = lambda path, *_, **__: sessions[path]
     try:
         classifier = SongClassifier(
-            'classifier', CLASSES, detector_path='detector' if gate else None
+            'classifier', CLASSES, detector_path='detector' if gate is True else None
         )
     finally:
         onnxruntime.InferenceSession = real
     classifier.stand_ins = sessions
     return classifier
+
+
+ONE_FILE_ANSWERS = [0]  # answers of the one-file graph compared with the two graphs' so far
 
 
 def classify(recording, gate=False, fires=None, tags=False):
@@ -260,6 +340,24 @@ def classify(recording, gate=False, fires=None, tags=False):
         answer['scan'],
         seen,
     )
+    if gate is True:
+        # the same recording through ONE graph that holds both: the same answer, to the last
+        # digit, whatever the length and whatever the detector says
+        one_file = service(recording, 'one file', fires)
+        same = one_file.classify(recording.audio, tags=tags)
+        # (`model` names the outputs of the graph, and the one graph has the gate's as well)
+        mine = {key: value for key, value in same.items() if key != 'model'}
+        theirs = {key: value for key, value in answer.items() if key != 'model'}
+        assert json.dumps(mine, sort_keys=True) == json.dumps(theirs, sort_keys=True), (
+            'one file answers differently',
+            recording.n_samples,
+            fires,
+        )
+        graph = one_file.stand_ins['classifier']
+        assert graph.calls == seen, ('classifier windows of the one-file graph', graph.calls, seen)
+        # every window of the scan once, the windows before a flagged run once more, the tail
+        assert graph.windows <= 2 * answer['scan']['windows'] + 1
+        ONE_FILE_ANSWERS[0] += 1
     return answer
 
 
@@ -426,6 +524,10 @@ def main():
     check_lengths()
     check_gate_patterns()
     check_positions(rng)
+    print(
+        f'one file: {ONE_FILE_ANSWERS[0]} of those answers repeated with the detector and the '
+        'classifier in one graph that keeps its frames: identical every time'
+    )
 
 
 if __name__ == '__main__':

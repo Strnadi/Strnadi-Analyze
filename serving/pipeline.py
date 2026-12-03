@@ -41,6 +41,13 @@ The STFT is then computed here, once for all the overlapping windows of a scan
 The classifier and the detector may each be of either kind. This is also what makes the detector
 gate pay: a waveform detector spends as long on its own STFT as it saves the classifier.
 
+A graph of `serving/export_compact.py` that holds the detector and the classifier in one file
+is run one window at a time, the detector inside the graph deciding whether the classifier runs
+(`SongClassifier.gated_windows`). The scan, the gate (flagged windows and one on either side) and
+everything after them are the same, so the answers are those of the two graphs run separately.
+Such a graph may also keep the spectrogram frames of the window before
+(`--advance-seconds 0.4`, the hop of the scan): its state is passed from call to call here.
+
 Digital silence in the upload is filled with background noise, as in training. The model is an ONNX
 graph exported by `serving/export_onnx.py`; peak normalisation is inside the graph (for a
 network-only graph: applied to the power here).
@@ -107,6 +114,32 @@ class SongClassifier:
         self.last_scan = None
         self.feed = self._feed_of(self.sess)
         self.detector_feed = self._feed_of(self.detector) if self.detector else None
+        # a graph with its detector inside (`serving/export_compact.py --detector`), perhaps one
+        # that keeps the spectrogram of the window before (`--advance-seconds`)
+        inputs = {value.name: value for value in self.sess.get_inputs()}
+        # an input with a default (`open`) is listed apart from the inputs that must be fed
+        optional = getattr(self.sess, 'get_overridable_initializers', list)()
+        inputs.update({value.name: value for value in optional})
+        self.one_file = 'classified' in self.outputs
+        self.state_shape = None
+        if self.one_file:
+            if detector_path:
+                raise ValueError('the graph has its detector inside: give no DETECTOR_PATH with it')
+            if 'open' not in inputs or not self.has_attention:
+                raise ValueError(
+                    'a gated graph of an earlier layout (no `open` input): export it again'
+                )
+            # the threshold is the one the graph was exported with
+            self.detector_threshold = float(metadata.get('gate_threshold', detector_threshold))
+            if 'previous_power' in inputs:
+                advance = int(metadata.get('advance_samples', 0))
+                if advance != int(round(SCAN_HOP * SR)):
+                    raise ValueError(
+                        f'the graph reuses the frames of a window {advance} samples earlier; '
+                        f'the scan steps by {int(round(SCAN_HOP * SR))}: export it with '
+                        f'--advance-seconds {SCAN_HOP}'
+                    )
+                self.state_shape = [int(size) for size in inputs['previous_power'].shape]
 
     @staticmethod
     def _feed_of(session):
@@ -114,8 +147,11 @@ class SongClassifier:
         {'input': 'power', 'n_fft', 'hop', 'bins'}: the STFT it was trained on, from its metadata."""
         metadata = session.get_modelmeta().custom_metadata_map
         name = session.get_inputs()[0].name
+        # a graph exported for one window per call (`serving/export_compact.py --one-window`)
+        first_size = (getattr(session.get_inputs()[0], 'shape', None) or [None])[0]
+        one_window = {'batch': 1} if first_size == 1 else {}
         if name != 'power':
-            return {'input': name}
+            return {'input': name, **one_window}
         if int(metadata.get('window_samples', WIN)) != WIN:
             raise ValueError(f'the graph was exported for windows of another length than {WIN}')
         if 'bin_lo' not in metadata:
@@ -125,6 +161,7 @@ class SongClassifier:
             'n_fft': int(metadata['n_fft']),
             'hop': int(metadata['hop']),
             'bins': (int(metadata['bin_lo']), int(metadata['bin_hi'])),
+            **one_window,
         }
 
     def _run(self, session, feed, y, sample_starts, outputs, batch):
@@ -134,6 +171,7 @@ class SongClassifier:
         network-only graph the batch's STFT frames are computed once and shared.
         """
         collected = [[] for _ in outputs]
+        batch = min(batch, feed.get('batch', batch))
         for first in range(0, len(sample_starts), batch):
             starts = sample_starts[first : first + batch]
             if feed['input'] == 'power':
@@ -228,12 +266,18 @@ class SongClassifier:
             if there
         ]
         none_index = self.labels.index('None')
-        keep = self.flagged_windows(y, sample_starts, none_index)
+        if self.one_file:
+            keep, collected = self.gated_windows(y, sample_starts, wanted)
+        else:
+            keep = self.flagged_windows(y, sample_starts, none_index)
         self.last_scan = {'windows': len(sample_starts), 'classified': int(keep.sum())}
         if not keep.any():
             return [], None
-        kept_starts = [start for start, kept in zip(sample_starts, keep) if kept]
-        collected = dict(zip(wanted, self._run(self.sess, self.feed, y, kept_starts, wanted, 32)))
+        if not self.one_file:
+            kept_starts = [start for start, kept in zip(sample_starts, keep) if kept]
+            collected = dict(
+                zip(wanted, self._run(self.sess, self.feed, y, kept_starts, wanted, 32))
+            )
         window_tags = collected.pop('elements', None)
         if not keep.all():
             # a window the detector did not flag holds no song: class "None", no vote
@@ -311,6 +355,74 @@ class SongClassifier:
         fires = 1 - probabilities[0][:, none_index] >= self.detector_threshold
         return self.with_neighbours(fires)
 
+    def gated_window(self, y, start, outputs, state=None, gate_open=False):
+        """One window through a graph that holds the detector and the classifier.
+
+        Args:
+            state: the `power_state` of the call for the window one scan step earlier, for a
+                graph that reuses its frames; None computes every frame.
+            gate_open: True runs the classifier whatever the detector says.
+
+        Returns {output name: value} for `outputs`, `p_song`, `classified` and, for a graph that
+        reuses frames, `power_state`.
+        """
+        names = ['p_song', 'classified', *outputs]
+        feed = {
+            'waveform': y[start : start + WIN][None].astype(np.float32),
+            'open': np.array(bool(gate_open)),
+        }
+        if self.state_shape is not None:
+            names.append('power_state')
+            fresh = state is None
+            feed['previous_power'] = np.zeros(self.state_shape, np.float32) if fresh else state
+            feed['fresh'] = np.array(fresh)
+        return dict(zip(names, self.sess.run(names, feed)))
+
+    def gated_windows(self, y, sample_starts, wanted):
+        """The windows of a scan through a graph that holds the detector and the classifier, one
+        call per window.
+
+        The gate is the one of `flagged_windows`: the classifier looks at the windows in which
+        the detector hears a song and at one window on either side. The window after a flagged
+        one is asked for with the gate open when its turn comes. The window before one was
+        passed over when its turn came, so it is run once more with the gate open (every frame
+        computed: it is not the window the state belongs to).
+
+        Returns:
+            keep: (windows,) bool, the windows the classifier looked at.
+            collected: {output name: values of those windows, in their order}.
+        """
+        step = int(round(SCAN_HOP * SR))
+        fires = np.zeros(len(sample_starts), bool)
+        rows, state, previous_start = {}, None, None
+        for index, start in enumerate(sample_starts):
+            # the state is the one of the window exactly one step earlier, or there is none
+            follows = previous_start is not None and start - previous_start == step
+            values = self.gated_window(
+                y,
+                start,
+                wanted,
+                state=state if follows else None,
+                gate_open=index > 0 and fires[index - 1],
+            )
+            state, previous_start = values.get('power_state'), start
+            # the comparison the graph makes (single precision)
+            fires[index] = np.float32(values['p_song'][0]) >= np.float32(self.detector_threshold)
+            if bool(values['classified']):  # only what is asked for: the state is large
+                rows[index] = {name: values[name] for name in wanted}
+        keep = self.with_neighbours(fires)
+        if not keep.any():
+            return keep, {}
+        for index in np.flatnonzero(keep):
+            if index not in rows:
+                again = self.gated_window(y, sample_starts[index], wanted, gate_open=True)
+                rows[index] = {name: again[name] for name in wanted}
+        collected = {
+            name: np.concatenate([rows[index][name] for index in np.flatnonzero(keep)])
+            for name in wanted
+        }
+        return keep, collected
+
     @staticmethod
     def with_neighbours(fires):
         """The windows that fire and one window on either side of each: as long as `fires`,
@@ -334,7 +446,11 @@ class SongClassifier:
         n_frames = int(np.ceil(seconds / self.frame_seconds))
         last_start = (len(y) - WIN) / SR
         if tail and last_start - starts[-1] > self.frame_seconds:
-            tail_tags = self._run(self.sess, self.feed, y, [len(y) - WIN], ['elements'], 1)[0]
+            if self.one_file:
+                last = self.gated_window(y, len(y) - WIN, ['elements'], gate_open=True)
+                tail_tags = last['elements']
+            else:
+                tail_tags = self._run(self.sess, self.feed, y, [len(y) - WIN], ['elements'], 1)[0]
             window_tags = np.concatenate([window_tags, tail_tags])
             starts = np.append(starts, last_start)
         return song_elements.stitch(window_tags, starts, n_frames, self.frame_seconds)

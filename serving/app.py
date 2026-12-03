@@ -21,6 +21,12 @@ takes 1.45 times less; with a network-only detector as well, 2.1 times less than
 (25 held-out recordings, 4 threads; `tests/check_serving_spectrogram.py`).
 DETECTOR_PATH may be of either kind too.
 
+MODEL_PATH may also be ONE graph of `serving/export_compact.py` with the detector inside
+(`--detector`, with or without `--advance-seconds 0.4`). It is run one window at a time, its
+gate deciding whether the classifier runs; no DETECTOR_PATH is given then, and the threshold is
+the one the graph was exported with. The answers are those of the two graphs side by side
+(`tests/check_serving_one_file.py`).
+
 Environment: MODEL_PATH, MODEL_LABELS, MIN_CONFIDENCE_PERCENT, MIN_REPRESENTANT_CONFIDENCE_PERCENT,
 MIN_ELEMENT_CONFIDENCE_PERCENT, DETECTOR_PATH (optional ONNX graph of a small song detector: the
 classifier then only sees the windows it flags), DETECTOR_THRESHOLD_PERCENT, THREADS, MODEL_LOG_FILE (optional second log target, tailed by the Vast.ai worker).
