@@ -14,6 +14,7 @@ def build_frontend(
     n_fft=1024,
     hop=320,
     sr=32000,
+    window=None,
     **norm_kw,
 ):
     """Waveform (B, N) -> spectrogram (B, C, n_bins, N / hop) front-end.
@@ -25,6 +26,8 @@ def build_frontend(
     `median_delta` is the default `median` with the derivatives added.
     n_fft: an int, or a list of ints for a multi-resolution stack (one channel group per window
     length).
+    window: samples of audio in one frame when that is more than `n_fft` (a multiple of it; for
+    a hop longer than n_fft, see `layers/stft_power.py`). None: n_fft.
     """
     from .db_delta_channels import DbDeltaChannels
     from .db_minmax_magma import DbMinMaxMagma
@@ -57,7 +60,7 @@ def build_frontend(
             n_bins=n_bins, fmin=fmin, fmax=fmax, n_fft=window_length, sr=sr
         )
         normalisation = norm_classes[norm](**norm_kw)
-        return SpecFrontend(filterbank, normalisation, window_length, hop)
+        return SpecFrontend(filterbank, normalisation, window_length, hop, window)
 
     if isinstance(n_fft, (list, tuple)):
         if len(n_fft) == 1:

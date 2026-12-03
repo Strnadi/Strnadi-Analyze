@@ -254,11 +254,16 @@ def load_logits_model(path):
     return LogitsModel(load_model(path)).eval()
 
 
-def export_mode(model, on=True):
-    """Switch every STFT to its conv1d path (standard ops only) before ONNX export."""
+def export_mode(model, on=True, dft='conv'):
+    """Switch every STFT to its export path (standard ops only) before ONNX export.
+
+    dft: 'conv' (one convolution per bin), or the same DFT in two stages with about a third of
+    the arithmetic: 'split' (for ONNX Runtime) or 'split_frames' (for a TFLite build);
+    `layers/stft_power.py`."""
     from layers.stft_power import StftPower
 
     for module in model.modules():
         if isinstance(module, StftPower):
             module.use_fft = not on
+            module.dft = dft
     return model

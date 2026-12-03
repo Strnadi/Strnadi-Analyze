@@ -27,9 +27,18 @@ from layers.freq_to_channels import FreqToChannels
 from layers.inverted_res_block import InvertedResBlock
 from layers.registry import build_frontend, build_head, build_temporal
 from layers.res_block import ResBlock
+from layers.separable_res_block import SeparableResBlock
 from layers.tonal_line_conv import TonalLineConv
 from losses.element_ctc import FRAME_TAGS
 from model.base import Model
+
+
+def _use_activation(model, kind):
+    """Replace every SiLU of `model` by an activation of class `kind`, in place."""
+    for module in list(model.modules()):
+        for name, child in list(module.named_children()):
+            if isinstance(child, nn.SiLU):
+                setattr(module, name, kind(inplace=child.inplace))
 
 
 class StrnadNet(Model):
@@ -69,6 +78,21 @@ class StrnadNet(Model):
             for as long as the element sounds: `element_logits` (B, n_tags, T). It needs training
             rows with element spans (`processing/build_element_spans_from_tones.py`).
 
+        separable: True replaces the plain residual blocks of every stage but the first with
+            depthwise-separable ones of the same shape (`layers/separable_res_block.py`): the
+            3x3 convolutions, most of the weights of the body, shrink about eightfold. 'all':
+            the first stage too. It has few weights but works on the largest feature map, so
+            in a small network it is the largest single share of the arithmetic.
+        activation: 'silu' (x * sigmoid(x), the default) or 'relu', for every activation of the
+            network. A ReLU is folded into the convolution before it when the graph is run; the
+            SiLUs are about a tenth of the time of one window in ONNX Runtime. 'relu_early':
+            ReLU in the stem and the first stage only, where the feature maps are largest and
+            nearly all of that time is spent, SiLU everywhere after.
+        fold_profiles: 0 folds the remaining frequency bins into the frame series with one full
+            layer (every channel-and-bin pair to every output: a sixth of the weights of a small
+            network). n > 0 factorises it: every channel takes n weighted sums over its own bins,
+            then one layer mixes the channels.
+
     `forward` returns a dict: `logits` (B, n_classes), `emb` (B, emb_dim), `att` (B, T) frame
     weights, `frames` (B, d, T), `frame_logits` (B, T), plus whatever the chosen head adds.
     """
@@ -93,6 +117,9 @@ class StrnadNet(Model):
         head_kw=None,
         element_tokens=0,
         element_frames=False,
+        fold_profiles=0,
+        separable=False,
+        activation='silu',
     ):
         super().__init__()
 
@@ -130,6 +157,8 @@ class StrnadNet(Model):
                     block_stride = (1, 1)
                 if dw and stage > 0:
                     block = InvertedResBlock(channels, stage_width, block_stride)
+                elif separable and (stage > 0 or separable == 'all'):
+                    block = SeparableResBlock(channels, stage_width, block_stride)
                 else:
                     block = ResBlock(channels, stage_width, block_stride)
                 blocks.append(block)
@@ -139,11 +168,29 @@ class StrnadNet(Model):
         # --- feature map -> frame series: fold the remaining frequency bins into channels
         self.fold = FreqToChannels()
         freq_bins_left = self.frontend.n_bins // (2 ** len(widths))
-        self.proj = nn.Sequential(
-            nn.Conv1d(channels * freq_bins_left, d, 1, bias=False),
-            nn.BatchNorm1d(d),
-            nn.SiLU(),
-        )
+        if fold_profiles:
+            # every channel first weighs its own frequency bins (`fold_profiles` weightings per
+            # channel), then the channels are mixed: far fewer weights than mixing every
+            # (channel, bin) pair with every output
+            self.proj = nn.Sequential(
+                nn.Conv1d(
+                    channels * freq_bins_left,
+                    channels * fold_profiles,
+                    1,
+                    groups=channels,
+                    bias=False,
+                ),
+                nn.BatchNorm1d(channels * fold_profiles),
+                nn.Conv1d(channels * fold_profiles, d, 1, bias=False),
+                nn.BatchNorm1d(d),
+                nn.SiLU(),
+            )
+        else:
+            self.proj = nn.Sequential(
+                nn.Conv1d(channels * freq_bins_left, d, 1, bias=False),
+                nn.BatchNorm1d(d),
+                nn.SiLU(),
+            )
 
         # --- temporal module: sees the order of the elements
         self.temporal = build_temporal(temporal, d, n_temporal, drop / 2)
@@ -164,6 +211,12 @@ class StrnadNet(Model):
         self.drop = nn.Dropout(drop)
         head_config = head_kw or {}
         self.cls = build_head(head, emb_dim, n_classes, **head_config)
+        assert activation in ('silu', 'relu', 'relu_early'), activation
+        if activation == 'relu':
+            _use_activation(self, nn.ReLU)
+        elif activation == 'relu_early':
+            _use_activation(self.stem, nn.ReLU)
+            _use_activation(self.cnn[: depths[0]], nn.ReLU)
 
     def frames(self, x):
         """Waveform (B, N) or spectrogram (B, C, F, T) -> frame series (B, d, T / 4).

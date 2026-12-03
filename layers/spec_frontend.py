@@ -10,11 +10,11 @@ from .stft_power import StftPower
 
 
 class SpecFrontend(nn.Module):
-    def __init__(self, bank, norm, n_fft=1024, hop=320):
+    def __init__(self, bank, norm, n_fft=1024, hop=320, window=None):
         super().__init__()
         # compute only the STFT bins the filterbank uses
         first_bin, end_bin = bank.bin_range
-        self.stft = StftPower(n_fft, hop, first_bin, end_bin)
+        self.stft = StftPower(n_fft, hop, first_bin, end_bin, window)
         self.bank = bank
         self.norm = norm
         self.hop = hop

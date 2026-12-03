@@ -63,6 +63,9 @@ WORKSPACE = os.environ.get('STRNADI_MODAL_WORKSPACE') or os.environ.get('STRNADI
 if not WORKSPACE:
     raise SystemExit('set STRNADI_WS: the workspace path inside the tables')
 GPU = os.environ.get('STRNADI_MODAL_GPU', 'T4')
+# Packages only some experiments need (the pretrained encoders of model/pretrained_audio_temporal.py:
+# "transformers einops torchaudio"), space-separated. Empty by default: the image stays as it is.
+EXTRA_PACKAGES = os.environ.get('STRNADI_MODAL_EXTRA_PIP', '').split()
 CPU = float(os.environ.get('STRNADI_MODAL_CPU', '8'))  # cores of a training container
 MODEL = os.environ.get('STRNADI_MODAL_MODEL', 'export/strnadi_classifier.onnx')
 DETECTOR = os.environ.get('STRNADI_MODAL_DETECTOR', '')
@@ -98,6 +101,7 @@ train_image = (
         'onnx',
         'onnxruntime',
         'umap-learn',
+        *EXTRA_PACKAGES,
     )
     .env({'STRNADI_WS': WORKSPACE, 'PYTHONPATH': CODE, 'PYTHONUNBUFFERED': '1'})
     .workdir(CODE)
