@@ -4,7 +4,8 @@ classifier is not evaluated for a window in which the detector hears no song.
     python -m serving.export_gated <detector.onnx> <classifier.onnx> <out.onnx> [--threshold 0.5]
 
 Both inputs are ordinary waveform graphs of `serving/export_onnx.py` (waveform (B, 128000) ->
-`probs`, `emb`, `att`, ...). The result takes the same waveform and returns
+`probs`, `emb`, `att`, ...). The result takes the same waveform (and, optionally, `open`: True runs the classifier whatever
+the detector says; left out, it is False) and returns
 
     p_song      (B,)   the detector's probability that the window holds a song
     classified  ()     bool: did the classifier run?
@@ -100,9 +101,22 @@ def _share_constants(main_nodes, main_initializers, branch_graph):
     return len(renamed)
 
 
+#: the optional input that opens the gate (a graph input with a default: an initializer of its name)
+OPEN = 'open'
+
+
+def open_input():
+    """The value info of the input `open`, for the graph that takes `gate_parts`."""
+    return helper.make_tensor_value_info(OPEN, TensorProto.BOOL, [])
+
+
 def gate_parts(detector, classifier, threshold, classifier_shapes, feed='waveform'):
     """The nodes of the gate: detector, condition and the `If` around the classifier. Both graphs
     read the tensor named `feed` (their own input name, `waveform` or `power`).
+
+    The classifier runs when the detector hears a song in the window or the input `open` is
+    True. `open` has a default (False), so a caller that never heard of it gets the plain gate;
+    the graph that uses these parts has to list `open_input()` among its inputs.
 
     Returns (nodes, initializers, output value infos, metadata).
     """
@@ -127,8 +141,11 @@ def gate_parts(detector, classifier, threshold, classifier_shapes, feed='wavefor
             'ReduceMax', ['p_song'], ['gate/loudest'], keepdims=0, name='gate/any_window'
         ),
         helper.make_node(
-            'GreaterOrEqual', ['gate/loudest', 'gate/threshold'], ['classified'], name='gate/fires'
+            'GreaterOrEqual', ['gate/loudest', 'gate/threshold'], ['gate/hears'], name='gate/fires'
         ),
+        # `open`: an input that is False unless the caller sets it; True runs the classifier
+        # whatever the detector says (the windows beside a flagged one, `serving/pipeline.py`)
+        helper.make_node('Or', ['gate/hears', OPEN], ['classified'], name='gate/open'),
         helper.make_node('Shape', [feed], ['gate/shape'], name='gate/shape'),
         helper.make_node(
             'Gather', ['gate/shape', 'gate/zero'], ['gate/batch'], axis=0, name='gate/batch'
@@ -139,6 +156,7 @@ def gate_parts(detector, classifier, threshold, classifier_shapes, feed='wavefor
         numpy_helper.from_array(np.array(1.0, np.float32), 'gate/one'),
         numpy_helper.from_array(np.array(threshold, np.float32), 'gate/threshold'),
         numpy_helper.from_array(np.array([0], np.int64), 'gate/zero'),
+        numpy_helper.from_array(np.array(False), OPEN),  # the default of the input
     ]
     shared = _share_constants(main.node, main.initializer, then)
     then_nodes = [
@@ -196,6 +214,7 @@ def gate_parts(detector, classifier, threshold, classifier_shapes, feed='wavefor
         outputs='p_song,classified,' + ','.join(classifier_outputs),
         gate='detector, then classifier inside an If',
         gate_threshold=str(threshold),
+        gate_open_input=OPEN,
         constants_shared=str(shared),
     )
     return nodes, initializers, outputs, metadata
@@ -216,7 +235,8 @@ def build(detector, classifier, threshold, classifier_shapes):
     )
     graph = helper.make_graph(
         nodes, 'detector_then_classifier',
-        [helper.make_tensor_value_info('waveform', TensorProto.FLOAT, ['batch', 128000])], outputs, initializers,
+        [helper.make_tensor_value_info('waveform', TensorProto.FLOAT, ['batch', 128000]), open_input()],
+        outputs, initializers,
     )  # fmt: skip
     model = helper.make_model(graph, opset_imports=opset, ir_version=ir_version)
     for key, value in metadata.items():

@@ -8,6 +8,9 @@ Two more outputs are appended when they apply; graphs without them are unchanged
   with `element_frames=True` (tags in the order of `losses.element_ctc.FRAME_TAGS`, 40 ms frames);
 - `map` (B, 2): the place of the window on the fixed map (`losses/fixed_prototypes.py`), with
   `--fixed-map`. Only meaningful for models trained with `prototype_loss_weight > 0`.
+- `atlas` (B, places): the cosine of the embedding to every place of the tree (metadata
+  `atlas_places`), for a model with a tree trained in (`model/strnadnet_atlas.py`) or with
+  `--tree-readout=<tree_readout.pt>`, a read-out fitted on it (`tools/fit_tree_readout.py`).
 The graph's metadata names what the service cannot know otherwise: `labels`, `outputs`, `models`
 (how many were averaged; the embedding of more than one is not a usable embedding), and for
 `elements` the `tags` in their order and `frame_seconds`.
@@ -29,6 +32,10 @@ frames (0.89 with plain `--split-stft`), 0.35 at 20 ms and 0.25 with one 40 ms s
 convolution form is 0.60 and 0.71. ONNX Runtime prefers plain `--split-stft` (0.9 times; the
 frames layout gains nothing there). The default stays the convolution, which the deployed
 service's graph was checked with.
+
+With `--round-bits=N` the weights are first rounded to N bits as `serving/export_compact.py
+--round-bits N` rounds them: the ordinary graph of exactly the network a compact graph holds, to
+compare the two (`tests/check_serving_one_file.py`).
 
 With `--network-only` the graph starts after the STFT: its input is `power` (B, frames, bins),
 the STFT power of the peak-normalised window in the bins the model's filterbank uses, which the
@@ -82,6 +89,12 @@ class Deploy(nn.Module):
             )
             assert same or not network_only, 'the models do not share one STFT'
         self.has_elements = all(getattr(m, 'element_head', None) is not None for m in models)
+        # a tree: a read-out fitted on the model and attached as `model.tree_readout`
+        # (`model/tree_readout.py`), or one trained into its embedding (`model/strnadnet_atlas.py`)
+        self.tree = None
+        if len(models) == 1:
+            own = models[0] if hasattr(models[0], 'atlas') else None
+            self.tree = getattr(models[0], 'tree_readout', own)
         self.fixed_map = fixed_map
         if fixed_map:
             emb_dim = {m.emb[0].out_features for m in models}
@@ -97,6 +110,8 @@ class Deploy(nn.Module):
             names.append('elements')
         if self.fixed_map:
             names.append('map')
+        if self.tree is not None:
+            names.append('atlas')
         return names
 
     @staticmethod
@@ -129,6 +144,10 @@ class Deploy(nn.Module):
             outputs.append(elements / n)
         if self.fixed_map:
             outputs.append(place / n)
+        if self.tree is not None:  # cosine of the embedding to every place of the tree
+            mapped = self.tree.map(outputs[1]) if hasattr(self.tree, 'map') else outputs[1]
+            unit = mapped / mapped.norm(dim=1, keepdim=True).clamp_min(1e-6)
+            outputs.append(unit @ self.tree.atlas_directions().T)
         return tuple(outputs)
 
 
@@ -145,6 +164,17 @@ def main():
     )
     torch.set_num_threads(int(os.environ.get('THREADS', 2)))
     models = [load_model(p) for p in run_checkpoints(spec)]
+    for option in sys.argv:
+        if option.startswith('--tree-readout='):
+            assert len(models) == 1, 'a tree read-out belongs to one model'
+            models[0].tree_readout = load_model(option.split('=', 1)[1])
+    for option in sys.argv:
+        if option.startswith('--round-bits='):  # the weights `serving/export_compact.py` stores
+            from evaluation.compression import round_weights
+            from layers.compressed_weight import bake_weights
+
+            bits = int(option.split('=', 1)[1])
+            models = [round_weights(bake_weights(model), bits) for model in models]
     dep = Deploy(models, fixed_map='--fixed-map' in sys.argv).eval()
     window_samples = int(WIN_S * SR)
 
@@ -200,7 +230,10 @@ def main():
             bin_lo=str(dep.bins[0]),
             bin_hi=str(dep.bins[1]),
             window_samples=str(window_samples),
+            frame_samples=str(dep.window),  # samples of audio in one frame (n_fft unless longer)
         )
+    if dep.tree is not None:
+        metadata.update(atlas_places=','.join(dep.tree.place_names))
     if dep.has_elements:
         frames = ref[dep.output_names.index('elements')].shape[-1]
         metadata.update(tags=','.join(FRAME_TAGS), frame_seconds=repr(WIN_S / frames))

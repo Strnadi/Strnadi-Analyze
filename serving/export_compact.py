@@ -40,6 +40,13 @@ has to be, and none of them is the network:
 Outputs of the graph: `probs`, `emb`, `att`, `elements` (and `map` with `--fixed-map`) as in the
 ordinary graphs; with a detector also `p_song` and `classified`.
 
+A graph with a detector has one more input, `open` (a bool with a default: left out, it is
+False). True runs the classifier whatever the detector says. The service uses it for the
+windows beside a flagged one, as its gate has always kept them, and can therefore run such a
+graph as it is (`serving/pipeline.py`: MODEL_PATH, no DETECTOR_PATH), also one that reuses the
+frames of the window before when it was exported with the service's scan step
+(`--advance-seconds 0.4`).
+
 Checked at the end: the graph against the PyTorch models on random audio and on the windows of
 `--check-windows` (N, 128000); file sizes; single-thread time per window with the gate closed and
 open.
@@ -59,7 +66,7 @@ from onnx import TensorProto, compose, helper, numpy_helper
 from config import CLASSES, SR, WIN_S
 from layers.compressed_weight import bake_weights
 from losses.element_ctc import FRAME_TAGS
-from serving.export_gated import gate_parts
+from serving.export_gated import gate_parts, open_input
 from serving.export_onnx import Deploy
 from training.checkpoint import load_model, run_checkpoints
 
@@ -76,31 +83,6 @@ class OneSpectrogram(Deploy):
         if shared is None or shared[0] is not power:
             self._shared = shared = (power, Deploy.spectrogram(self.models[0], power))
         return shared[1]
-
-
-class WithAtlas(OneSpectrogram):
-    """`Deploy` for one model with a tree: one more output, `atlas` (B, places), the cosine of the
-    embedding to every place of the tree (its leaves, then the centre of every branch that is a
-    class; metadata `atlas_places`). The tree is either trained into the model's embedding
-    (`model/strnadnet_atlas.py`) or a read-out fitted on it afterwards and attached as
-    `model.tree_readout` (`model/tree_readout.py`, `--tree-readout`)."""
-
-    @property
-    def output_names(self):
-        return [*super().output_names, 'atlas']
-
-    def forward(self, power):
-        outputs = Deploy.forward(self, power)
-        embedding = outputs[1]
-        model = self.models[0]
-        if hasattr(model, 'tree_readout'):
-            mapped = model.tree_readout.map(embedding)
-            places = model.tree_readout.atlas_directions()
-        else:
-            mapped, places = embedding, model.atlas_directions()
-        # unit: the leaves, then the branch centres
-        unit = mapped / mapped.norm(dim=1, keepdim=True).clamp_min(1e-6)
-        return (*outputs, unit @ places.T)
 
 
 def _same_frontend(models):
@@ -120,8 +102,6 @@ def network_graph(models, fixed_map=False, one_window=False):
     their front-end. `one_window`: the graph takes exactly one window (B = 1) instead of any
     number; every shape is then a constant, which removes the operators that compute shapes."""
     kind = OneSpectrogram if len(models) > 1 and _same_frontend(models) else Deploy
-    if len(models) == 1 and (hasattr(models[0], 'atlas') or hasattr(models[0], 'tree_readout')):
-        kind = WithAtlas
     deploy = kind(models, fixed_map=fixed_map).eval()
     deploy.network_only = True
     frames = WINDOW_SAMPLES // deploy.hop
@@ -140,9 +120,8 @@ def network_graph(models, fixed_map=False, one_window=False):
     }
     if deploy.has_elements:
         metadata.update(tags=','.join(FRAME_TAGS), frame_seconds=repr(WIN_S / 100))
-    if kind is WithAtlas:
-        tree = getattr(models[0], 'tree_readout', models[0])
-        metadata.update(atlas_places=','.join(tree.place_names))
+    if deploy.tree is not None:
+        metadata.update(atlas_places=','.join(deploy.tree.place_names))
     for key, value in metadata.items():
         entry = model.metadata_props.add()
         entry.key, entry.value = key, value
@@ -974,6 +953,8 @@ def join(
             helper.make_tensor_value_info('power_state', TensorProto.FLOAT, state_shape)
         ]
         metadata.update(advance_samples=str(advance), state_frames=str(interior))
+    if detector is not None:
+        inputs.append(open_input())  # optional: True runs the classifier whatever the detector says
     graph = helper.make_graph(nodes, 'compact', inputs, outputs, initializers)
     model = helper.make_model(graph, opset_imports=opset, ir_version=ir_version)
     metadata.update(input='waveform', stft='streaming' if advance else stft)

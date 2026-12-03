@@ -7,7 +7,8 @@
 2. A network with weights on a grid (4 bits; three values; 90 % zeros) exported compactly gives
    the outputs of the PyTorch model, and its weights are stored as packed integers.
 3. A detector on the classifier's frames in front of it: the gate opens and closes, and the
-   outputs agree with the two models run separately.
+   outputs agree with the two models run separately; the optional input `open` runs the
+   classifier whatever the detector says.
 4. The streaming graph, fed consecutive windows 0.4 s apart with its spectrogram state passed
    on, gives the outputs of the ordinary graph on the same samples.
 """
@@ -116,6 +117,16 @@ def check_gate():
         print(
             f'gate at {threshold:.3f} (p_song {p_song:.3f}): classifier ran: {bool(got["classified"])}'
         )
+        # the optional input `open` runs the classifier whatever the detector says; False is
+        # what leaving it out means
+        feed = {'waveform': wave.numpy()}
+        forced = dict(zip(names, session(joined).run(None, {**feed, 'open': np.array(True)})))
+        assert bool(forced['classified']) and float(np.abs(forced['probs'] - want).max()) < 1e-4
+        assert abs(float(forced['p_song'][0]) - p_song) < 1e-4  # the detector's answer is kept
+        unforced = dict(zip(names, session(joined).run(None, {**feed, 'open': np.array(False)})))
+        assert bool(unforced['classified']) == opens
+        assert float(np.abs(unforced['probs'] - got['probs']).max()) == 0
+    print("gate opened by the input `open`: the classifier runs and p_song is still the detector's")
 
 
 def copy_of(model):
