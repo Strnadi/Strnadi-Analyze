@@ -10,8 +10,11 @@
 #
 # **Differs from `efficient_39k` in:** `widths=(8, 16, 24, 48), d=16, emb_dim=16, n_temporal=2, fold_profiles=1`.
 #
-# **Status:** trained 2026-12-02, one seed: 97.08 % against 96.96 +- 0.22 % of
-# `merged_190k_tags` (three seeds). `docs/SMALLEST_MODEL.md` has the table.
+# **Status:** trained 2026-12-02 and 03, three seeds: 97.08, 96.55 and 96.61 %, 96.75 +- 0.24 %
+# against 97.03 +- 0.15 % of `efficient_34k` (-0.29 [-0.57, -0.01] on the same clips) and
+# 96.96 +- 0.18 % of `merged_190k_tags` (-0.21 [-0.57, +0.14]). The first seed had flattered it:
+# half the weights of `efficient_34k` for about a quarter of a point. `docs/SMALLEST_MODEL.md`
+# has the table; `efficient_16k_long` asks whether the schedule is where the points went.
 #
 # Run from the repository root with `python -m experiments.efficient_16k`.
 # Training writes to `$STRNADI_WS/runs/efficient_16k/` (TensorBoard: `tb/` in every fold directory).

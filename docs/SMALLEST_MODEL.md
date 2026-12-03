@@ -381,8 +381,8 @@ cut off when the GPU budget ran out and are being finished on a CPU.
 | Axis | Last step that holds | First step that drops |
 |---|---|---|
 | Width of the plain network | 49 k: 96.74 +- 0.07 % | 25 k: 96.52 +- 0.07 % (-0.44 [-0.78, -0.13]) |
-| Redesigned network, body | `efficient_16k` (stages 8, 16, 24, 48): 97.08 % (one seed; its other two seeds and the rungs of 13, 11, 9 and 7 thousand: training) | stages 6, 12, 24, 48: 96.44 %; 4, 8, 16, 32: 96.08 % |
-| Redesigned network, frame series and embedding | 16 numbers: 96.72 % (`efficient_25k`), 97.08 % (`efficient_16k`) | 8 numbers: 96.02 % (`efficient_19k_d8`) |
+| Redesigned network, body | `efficient_34k` (stages 8, 16, 32, 64): 97.03 +- 0.15 %, three seeds | `efficient_16k` (stages 8, 16, 24, 48, a frame series of 16): 96.75 +- 0.24 %, three seeds (-0.29 [-0.57, -0.01] against `efficient_34k`); stages 6, 12, 24, 48: 96.44 %; 4, 8, 16, 32: 96.08 % (the rungs of 13, 11, 9 and 7 thousand: queued) |
+| Redesigned network, frame series and embedding | 32 numbers (`efficient_34k`); 16 numbers: 96.72 % (`efficient_25k`), 96.75 +- 0.24 % (`efficient_16k`), a quarter point down | 8 numbers: 96.02 % (`efficient_19k_d8`) |
 | Redesigned network, temporal blocks | two: 97.03 +- 0.15 % (`efficient_34k`, three seeds); one: 96.78 % | |
 | Zeros in the plain 0.19 M network | 90 % (lottery ticket 96.83 %, gradual pruning 96.78 %); 95 %: 96.62 +- 0.18 % (three seeds, -0.34 [-0.66, -0.03]) | 97 %: 95.69 %; 98 %: 93.38 % |
 | Zeros in the redesigned 39 k network | 50 %: 96.91 %; 70 %: 96.72 % | 80 %: 96.22 % (-0.74 [-1.24, -0.25]) |
@@ -405,10 +405,17 @@ What the table says:
   share, is what the task needs.
 - **What cannot go:** the width of the first stages of the body, a frame series of at least 16
   numbers, 128 mel bands, the exact median.
-- **The other outputs give way before the class does.** At 16 k the class head still holds
-  (97.08 %), but the element onsets are less exact (94.1 % within 0.1 s against 95.3 % at 34 k
+- **The 16 k rung is where it starts to cost.** Its first seed said 97.08 %; the other two
+  96.55 and 96.61 %, so 96.75 +- 0.24 % against 97.03 +- 0.15 % for `efficient_34k`: -0.29
+  points [-0.57, -0.01] on the same clips, and -0.21 [-0.57, +0.14] against the 0.19 M
+  network. One seed had flattered it. `efficient_34k` stays the smallest network for which
+  nothing measured on the clips is lost; `efficient_16k` is the same thing at half the weights
+  for a quarter to a third of a point (its folds train to the last epoch of a schedule made
+  for a larger network: `efficient_16k_long` asks whether that is where the points went).
+- **The other outputs give way before the class does.** At 16 k the element onsets are less exact (94.1 % within 0.1 s against 95.3 % at 34 k
   and 96.3 % for the 0.19 M network; median error 21 against 18 ms) and the embedding of 16
-  numbers is a little worse (10 nearest neighbours 96.58 % against 96.83 % at 34 k).
+  numbers is a little worse (10 nearest neighbours 96.33 to 96.58 % over its three seeds
+  against 96.83 % at 34 k).
 
 ### Arithmetic, not only bytes
 
@@ -1110,16 +1117,38 @@ with both ways of voting and `tests/check_serving_elements.py` without a model.
 **The window to cut.** A window placed from the song's ending alone (3.2 s before it, 0.8 s
 after) held the whole annotated song for 93 to 94 % of the songs, and for 96 to 97 % once the
 ending is that of the right detection; with at least 0.2 s to spare on both sides for 70 %.
-A window placed on the middle of the measured song holds it for 98.4 to 98.9 %, with 0.2 s to
-spare for 96 %, the song 0.09 to 0.10 s off the middle at the median: the annotated songs
+A window placed on the middle of the measured song holds it for 98.4 to 98.9 % (99.4 to
+99.8 % with the rule for over-long songs below), with 0.2 s to spare for 96 %, the song 0.09 to 0.10 s off the middle at the median: the annotated songs
 are 2.2 s long at the median and under 3.25 s for 99 of 100. Every segment now carries that
 window (`"window": [start, end]`, `serving.scan.centred_window`; near an end of the recording
-it is moved inside), and two marks, `cutAtStart` and `cutAtEnd`: the song's first element is
-running when the recording starts, or its last when it ends. A clip that slices a song is
-then not the same answer as an unfinished song. The songs the centred window still misses
-(seven of 620, `figs/service_songs_centred_window_misses.png`) are those where the tags run a
-distant male's phrase, or another bird's trill, into the phrase of the song, so that the
-measured song is four seconds long and more: a matter of the tags, not of the placement.
+it is moved inside), and two marks, `cutAtStart` and `cutAtEnd`: the song's first element
+starts, or its last one ends, within 0.15 s of an end of the recording. A clip that slices a
+song is then not the same answer as an unfinished song. How well the marks tell the two apart,
+on 4 s clips cut from the held-out songs (650 each):
+
+| The clip | 0.19 M network behind its detector: marked | 34 k file: marked |
+|---|---|---|
+| holds the whole song | 2 % at the start, none at the end | 1 % at the start, none at the end |
+| ends in the middle of the song | 95 % | 62 % |
+| ends 0.5 s before the song does | 83 % | 55 % |
+| starts in the middle of the song | 82 % | 69 % |
+| starts 0.5 s into the song | 97 % | 77 % |
+
+A mark is to be believed; a missing mark is not proof, least with the small network, whose
+tags fade earlier towards the edge of a window (with a slack of one frame and a half, as first
+written, the large network marked 85, 40, 38 and 59 % of the four kinds of cut clip). A clip
+that ends in the pause between two elements cannot be marked by anything: nothing is sounding
+at its end. "Holds the song" is meant strictly: the ornithologists' whole song, from the start of the
+phrase to the end of the last element, inside the window to 50 ms. In the reported window
+there is typically 0.9 s before the annotated start and 0.9 s after the annotated end (for one
+song in twenty less than 0.5 s before, less than 0.26 s after); no song has less than half of
+itself inside. The songs the centred window missed (seven to ten of 620,
+`figs/service_songs_centred_window_misses.png`) were those where the tags run a distant male's
+phrase, or another bird's trill, into the phrase of the song, so that the measured "song" is
+3.4 to 6 s long, and what the window then lost was the wrong end: the last 0.1 to 1 s, the
+ending. A measured song longer than 3.5 s is therefore placed by its last 3.5 s. With that the
+whole song is inside for 99.4 % (0.19 M network, 4 of 624 not, two of them missing a part of
+the ending) and 99.8 % (34 k, one of 620 not).
 
 **Where a song starts** (`figs/service_song_starts.png`). Counted against the annotation, the
 reported segments start 0.1 to 0.16 s late at the median and hold the whole annotated song
@@ -1156,9 +1185,18 @@ clips that is three or four of 79, 63 and 64; the complete BhBl songs it misses 
 unfinished (29 of 237 answers over the three seeds, against 18). Along the whole ladder
 of section 10 the recall of BhBl is 91 % on average from 88 thousand weights up (nine runs),
 88 % between 30 and 50 thousand (sixteen runs) and 86 % at 25 thousand and below (nine runs),
-one clip being 1.3 points: it is the size and not this network, and it is small. Two of the
-six flagged clips nobody has audited yet are BhBl clips that the models call unfinished
-(`F000882.wav.1.wav`, `F001381.wav.12.wav`), so a part of it may be the labels.
+one clip being 1.3 points: it is the size and not this network, and it is small.
+
+Looked at, it is smaller still (`figs/bhbl_clips_the_small_network_misses.png`: each clip in
+its source recording). Eleven BhBl clips are missed by two or three seeds of the small network,
+six of them by the large one as well. Of the five that only the small one misses, two have
+their low whistle at or beyond the end of the labelled clip (in `F001033.wav.3.wav` it starts
+0.15 s after the clip ends: "Unfinished" is what the window holds, and the large network says
+BhBl with almost nothing of the whistle to see), one has an ending that is barely there, and two
+are misses to the eye: a faint low whistle after a phrase the clip starts in the middle of,
+and two whistles a kilohertz higher than usual. Two or three clips of 79, then, and a question
+for the labels: what should a clip be called whose song is complete and whose ending the clip
+cut off?
 
 A second, much larger look at the same question has no labels and needs none. The seven
 passive recorders held out of everything (`data/jcu_test.csv`: 12,876 songs BirdNET found, at
@@ -1213,6 +1251,35 @@ far and noisy, the two answer alike). And one weakness is common to all: hard cl
 ten points from every network. With a 16 kHz microphone the endings between 6.5 and 9 kHz
 are partly gone; all lose a point and a half, and a complete song is given a wrong dialect for
 0.8 % of them by the large network and 1.1 % by the small one.
+
+**The read-out on the other seeds.** Fitted on the second and third seed of `efficient_34k`
+as on the first: species right for 99.4 and 99.5 % of the held-out clips, the class by the
+nearest place for 96.7 % on both (their heads: 97.1 and 96.8 %), BhBl 87 and 86 %, BlBh 81 and
+79 %, "no song" 83 and 86 %. The tree read from a finished network does not depend on which
+network it was.
+
+**Integers only.** ONNX Runtime's converter makes an all-integer graph of the trained network
+from 256 calibration clips (`evaluation/integer_graph.py`). For the 0.19 M network that cost
+nothing (97.16 %; 97.03 % with percentile ranges). The small network is touchier: 95.19 %
+with ranges from the minimum and the maximum, two points down, and 96.91 % with percentile
+ranges, a quarter point down; the graph is 190 kB and its network takes 9.5 ms a window on one
+thread, slower here than the floating-point graph with 8-bit weights. For a device that can
+only compute in integers it is there; it is not a way to make this model smaller or faster.
+
+**The flagged clips, again, with the small network's embedding**
+(`evaluation/label_suspects.py` on its three seeds). With the labels as they were before the
+audit it flags 248 clips and 199 of the 225 the audit relabelled (88 %), naming the audit's
+label for 97 % of those: the method works as well from 32 numbers as from 64. With the labels
+as they are it flags 63: 47 the audit confirmed, 8 whose label the audit gave, 8 nobody has
+looked at. Together with the list of the 0.19 M network ten clips are unaudited
+(`figs/label_suspects_never_audited.png`). To the eye: in three BhBl clips the low whistle is
+at or beyond the clip's end; an XB with its short high element plain to see and a faint BlBh
+are right and hard; two XB show no high element (one of them a whistle and then a low note, as
+of a BhBl) and are doubtful; the rest are scenes with two songs or another species where a
+second pair of eyes is needed. They are for the next audit round, not for me to relabel.
+`data/clips_audited_hard_v1.csv` (`processing/build_hard_examples.py`) marks the 69 flagged
+clips with a checked label to be drawn three times as often; `efficient_34k_hard_examples` is
+queued on it.
 
 ### Honest probabilities: one temperature (`tools/fit_temperature.py`, `--temperature`)
 
@@ -1329,10 +1396,27 @@ recurs, not through a voice. What the head is asked to pull together matters acc
 male's song type 76 %, song types within one recording (no link across recordings at all)
 78 %, all songs of a male 61 %.
 
-A "who" output is therefore a branch of its own on the shared spectrogram, which is the larger
-half of the work, and not a read-out of the dialect embedding or a level of its tree.
-Measured with throw-away scripts, nothing of it is in the repository yet; a branch trained
-from scratch, from the dialect weights, and on the frozen first stage is being measured.
+A "who" output is therefore a branch of its own, not a read-out of the dialect embedding or
+a level of its tree. How much of the network could it share? Trained on the males of the
+training split and read on the seven held-out males that have songs in two or more recordings
+(492 songs; the nearest song of another recording is the same male by chance for 8 %):
+
+| The "who" branch | Weights trained | Nearest song of another recording is the same male |
+|---|---|---|
+| a small head on the frozen frame series of `efficient_34k` | 11 k | 41 % |
+| the whole network, starting from the dialect weights | 33 k | 58 % |
+| stem and first stage of `efficient_34k` frozen and shared, the later stages its own | 32 k | 64 % |
+| a small head on the log-mel spectrogram | 17 k | 65 % |
+| the whole network from scratch | 33 k | 69 % |
+
+The first stage, which with the spectrogram is nearly nine tenths of the arithmetic of one
+window, can be shared without loss that seven males can show; the later stages cannot, and the
+dialect weights are a worse start than none. Seven males are few (per male the best branch
+ranges from 16 to 99 %), the equal error of same-male pairs stays at 35 % for every branch, and
+1,600 songs of 40 males are a small school for this. So: possible as a second branch on the
+shared first stage, about two songs in three for a male never met, and not something the
+dialect model gives away for free. Measured with throw-away scripts; nothing of it is in the
+repository.
 
 ### A schedule made for the large network
 
