@@ -9,6 +9,12 @@ table. Raw (not normalised) audio goes into both models: the exported graph norm
 Reported per file: size, largest probability difference, share of clips with the same predicted
 class, accuracy, and milliseconds per 4 s clip on one thread. A float16 or float32 file should
 agree on every clip; anything else means the conversion is broken (see serving/export_tflite.py).
+
+The reference is the model as it was trained, with its FFT. The export forms of the STFT are not
+equally close to it: on 400 clips the two-stage DFT (`serving/export_onnx.py --split-stft`) gave
+the class probabilities of a float64 FFT to 6e-8, the convolution form moved them by up to 0.008
+(`layers/stft_power.py`). Comparing a file with the convolution path, as this check did before,
+called the more exact file the wrong one.
 """
 
 import os
@@ -21,7 +27,7 @@ from ai_edge_litert.interpreter import Interpreter
 
 from config import C2I
 from serving.export_onnx import Deploy
-from training.checkpoint import export_mode, load_model, run_checkpoints
+from training.checkpoint import load_model, run_checkpoints
 from training.data import load_seg, read_table
 
 CLIP_SAMPLES = 128000
@@ -72,7 +78,6 @@ def main():
 
     waves, labels = test_clips(checkpoints[0], n_clips)
     reference_model = Deploy([load_model(path) for path in checkpoints]).eval()
-    export_mode(reference_model, True)
     with torch.no_grad():
         started = time.time()
         reference_model(torch.from_numpy(waves[:20]))

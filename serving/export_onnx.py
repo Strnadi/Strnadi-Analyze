@@ -19,6 +19,17 @@ the export graph. (The research exporter only checked the second; the audit aske
 For phones: ONNX Runtime Mobile runs this file directly; a TFLite build can be produced from it with `onnx2tf`,
 after which the same parity check must be repeated on the .tflite (not done here).
 
+With `--split-stft` the STFT in the graph is the two-stage DFT of `layers/stft_power.py` instead
+of one convolution per bin: the same numbers (to 6e-8) with about a third of the arithmetic,
+and a file without the stored kernels (0.6 instead of 2.8 MB for a 34 k network). In a small
+model's graph the STFT is the largest part: two thirds of the time of a TFLite build of the
+34 k network. `--split-stft=frames` is the layout for such a build: untrained copies in
+TFLite (XNNPACK, one thread) took 0.76 times the CPU time of the convolution form at 10 ms
+frames (0.89 with plain `--split-stft`), 0.35 at 20 ms and 0.25 with one 40 ms step, where the
+convolution form is 0.60 and 0.71. ONNX Runtime prefers plain `--split-stft` (0.9 times; the
+frames layout gains nothing there). The default stays the convolution, which the deployed
+service's graph was checked with.
+
 With `--network-only` the graph starts after the STFT: its input is `power` (B, frames, bins),
 the STFT power of the peak-normalised window in the bins the model's filterbank uses, which the
 service computes once for all the overlapping windows of a scan (`serving/spectrogram.py`). The
@@ -60,12 +71,14 @@ class Deploy(nn.Module):
         self.network_only = network_only
         first = models[0].frontend.stft  # a single-resolution front-end
         self.n_fft, self.hop, self.bins = first.n_fft, first.hop, (first.bin_lo, first.bin_hi)
+        self.window = first.window  # samples of audio in one frame (`layers/stft_power.py`)
         for model in models:  # one STFT has to serve them all
             stft = model.frontend.stft
-            same = (stft.n_fft, stft.hop, stft.bin_lo, stft.bin_hi) == (
+            same = (stft.n_fft, stft.hop, stft.bin_lo, stft.bin_hi, stft.window) == (
                 self.n_fft,
                 self.hop,
                 *self.bins,
+                self.window,
             )
             assert same or not network_only, 'the models do not share one STFT'
         self.has_elements = all(getattr(m, 'element_head', None) is not None for m in models)
@@ -123,6 +136,13 @@ def main():
     arguments = [argument for argument in sys.argv[1:] if not argument.startswith('--')]
     spec, out_path = arguments[0], arguments[1]
     network_only = '--network-only' in sys.argv
+    stft_form = (
+        'split_frames'
+        if '--split-stft=frames' in sys.argv
+        else 'split'
+        if '--split-stft' in sys.argv
+        else 'conv'
+    )
     torch.set_num_threads(int(os.environ.get('THREADS', 2)))
     models = [load_model(p) for p in run_checkpoints(spec)]
     dep = Deploy(models, fixed_map='--fixed-map' in sys.argv).eval()
@@ -144,12 +164,12 @@ def main():
         if network_only:
             dep.network_only = True
         else:
-            export_mode(dep, True)
+            export_mode(dep, True, dft=stft_form)
         ref = dep(graph_input(x))
     d_path = float((ref_fft[0] - ref[0]).abs().max())
     print(
         'trained model on the waveform vs '
-        + ("the network on the service's STFT" if network_only else 'export (conv) path')
+        + ("the network on the service's STFT" if network_only else f'export ({stft_form}) path')
         + ', max |dp|:',
         d_path,
     )

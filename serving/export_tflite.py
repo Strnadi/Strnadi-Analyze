@@ -12,6 +12,13 @@ session on R2 fold 0, 400 clips, research log section 17.9):
     int8      2.0 MB, 1.5 % of clips change class and it is slower on x86: needs full-integer
               quantisation with a calibration set before use
 
+For the small networks (34 thousand parameters) that table no longer holds: float16 changed the
+class of 1 clip in 400, and not because of the network's weights (they move a class probability
+by 0.002 in half precision) but because of the DFT tables in the graph, which need single
+precision (0.06 to 0.11). Use the float32 file of an export with `--split-stft=frames` (0.8 MB,
+the model's answer to 1e-4) until the tables can be kept out of the conversion
+(`docs/SMALLEST_MODEL.md`, "The same changes in a phone's runtime").
+
 Three things matter and are fixed here:
 
 - the input is static, one clip of 4 s (`waveform:1,128000`). With a dynamic batch dimension a

@@ -18,9 +18,10 @@ lowest levels or clips. Both are set from the first training batch (the range be
 0.1 % and 99.9 % points of the values) and stored as start times e^s like the weight steps, so
 that weight decay pulls them to their start.
 
-This is the simulation used for training and for measuring the cost. The integer graph that an
-8-bit runtime executes is still produced by the runtime's own converter
-(`evaluation/compression.py`, calibrated int8), which chooses its own scales.
+This is the simulation used for training and for measuring the cost.
+`evaluation/integer_graph.py` turns a model trained this way into the graph an 8-bit runtime
+executes, with the learned grids of the weights and of these activations handed to the
+runtime's converter instead of the ones it would calibrate itself.
 """
 
 import torch
@@ -35,6 +36,7 @@ class QuantizedActivation(nn.Module):
     def __init__(self, bits=8):
         super().__init__()
         self.levels = 2**bits - 1
+        self.as_affine = False  # True: compute on the integer grid of `affine` (set for export)
         self.register_buffer('step_start', torch.ones(()))
         self.register_buffer('offset_start', torch.zeros(()))
         self.register_buffer('ready', torch.zeros((), dtype=torch.bool))
@@ -52,11 +54,24 @@ class QuantizedActivation(nn.Module):
         self.step_start.copy_(((high - low) / self.levels).clamp_min(1e-4))
         self.ready.fill_(True)
 
+    def affine(self):
+        """(scale, zero_point) of the 8-bit affine grid a runtime uses: value = scale * (q -
+        zero_point). The learned offset is moved to the nearest whole step (at most half a step,
+        a 500th of the range), because an integer zero point cannot hold a fraction."""
+        step = float(self.step_start * self.log_step.exp())
+        offset = float(self.offset_start + self.offset_shift * self.step_start)
+        return step, int(min(max(round(-offset / step), 0), self.levels))
+
     def forward(self, x):
         if not self.ready:
             if not self.training:
                 return x
             self._start(x)
+        if self.as_affine:  # for export: becomes QuantizeLinear / DequantizeLinear in the graph
+            step, zero_point = self.affine()
+            return torch.fake_quantize_per_tensor_affine(
+                x.float(), step, zero_point, 0, self.levels
+            ).to(x.dtype)
         # in float32 whatever the mixed-precision mode: a small step underflows in float16
         values = x.float()
         step = (self.step_start * self.log_step.exp()).float()

@@ -1,9 +1,10 @@
 """The smallest self-contained graph of a trained classifier (and, optionally, a detector in front
 of it): waveform in, answers out, one file.
 
-    python -m serving.export_compact <classifier model.pt | run dir> <out.onnx>
-        [--detector <model.pt | run dir>] [--threshold 0.5]
+    python -m serving.export_compact <classifier model.pt | run dir | several, comma-separated> <out.onnx>
+        [--detector <model.pt | run dir>] [--threshold 0.5] [--tree-readout tree_readout.pt]
         [--round-bits 4] [--detector-round-bits 8] [--stft split|conv|native] [--fixed-map] [--check-windows windows.npy]
+        [--advance-seconds 0.4 [--check-recording recording.npy]]
 
 Four things make the ordinary waveform graph of `serving/export_onnx.py` larger and slower than it
 has to be, and none of them is the network:
@@ -66,17 +67,70 @@ WINDOW_SAMPLES = int(WIN_S * SR)
 
 
 # ---------------------------------------------------------------------------- the network part
-def network_graph(models, fixed_map=False):
-    """The models from the STFT power on, as an ONNX model with input `power` (B, frames, bins)."""
-    deploy = Deploy(models, fixed_map=fixed_map).eval()
+class OneSpectrogram(Deploy):
+    """`Deploy` for several models with the same front-end (an ensemble of seeds): the
+    filterbank, the logarithm and the median are computed once and every model reads them."""
+
+    def spectrogram(self, model, power):
+        shared = getattr(self, '_shared', None)
+        if shared is None or shared[0] is not power:
+            self._shared = shared = (power, Deploy.spectrogram(self.models[0], power))
+        return shared[1]
+
+
+class WithAtlas(OneSpectrogram):
+    """`Deploy` for one model with a tree: one more output, `atlas` (B, places), the cosine of the
+    embedding to every place of the tree (its leaves, then the centre of every branch that is a
+    class; metadata `atlas_places`). The tree is either trained into the model's embedding
+    (`model/strnadnet_atlas.py`) or a read-out fitted on it afterwards and attached as
+    `model.tree_readout` (`model/tree_readout.py`, `--tree-readout`)."""
+
+    @property
+    def output_names(self):
+        return [*super().output_names, 'atlas']
+
+    def forward(self, power):
+        outputs = Deploy.forward(self, power)
+        embedding = outputs[1]
+        model = self.models[0]
+        if hasattr(model, 'tree_readout'):
+            mapped = model.tree_readout.map(embedding)
+            places = model.tree_readout.atlas_directions()
+        else:
+            mapped, places = embedding, model.atlas_directions()
+        # unit: the leaves, then the branch centres
+        unit = mapped / mapped.norm(dim=1, keepdim=True).clamp_min(1e-6)
+        return (*outputs, unit @ places.T)
+
+
+def _same_frontend(models):
+    first = models[0].frontend
+    return all(
+        type(m.frontend.norm) is type(first.norm)
+        and m.frontend.bank.fb.shape == first.bank.fb.shape
+        and torch.equal(m.frontend.bank.fb, first.bank.fb)
+        and not list(m.frontend.norm.parameters())
+        for m in models
+    )
+
+
+def network_graph(models, fixed_map=False, one_window=False):
+    """The models from the STFT power on, as an ONNX model with input `power` (B, frames, bins).
+    Several models are averaged (`serving/export_onnx.py`), on one spectrogram where they share
+    their front-end. `one_window`: the graph takes exactly one window (B = 1) instead of any
+    number; every shape is then a constant, which removes the operators that compute shapes."""
+    kind = OneSpectrogram if len(models) > 1 and _same_frontend(models) else Deploy
+    if len(models) == 1 and (hasattr(models[0], 'atlas') or hasattr(models[0], 'tree_readout')):
+        kind = WithAtlas
+    deploy = kind(models, fixed_map=fixed_map).eval()
     deploy.network_only = True
     frames = WINDOW_SAMPLES // deploy.hop
-    example = torch.rand(2, frames, deploy.bins[1] - deploy.bins[0]) + 1e-3
+    example = torch.rand(1 if one_window else 2, frames, deploy.bins[1] - deploy.bins[0]) + 1e-3
     buffer = io.BytesIO()
+    any_batch = {name: {0: 'batch'} for name in ['power'] + deploy.output_names}
     torch.onnx.export(
         deploy, (example,), buffer, input_names=['power'], output_names=deploy.output_names,
-        dynamic_axes={name: {0: 'batch'} for name in ['power'] + deploy.output_names},
-        opset_version=17, dynamo=False,
+        dynamic_axes=None if one_window else any_batch, opset_version=17, dynamo=False,
     )  # fmt: skip
     model = onnx.load_from_string(buffer.getvalue())
     metadata = {
@@ -86,6 +140,9 @@ def network_graph(models, fixed_map=False):
     }
     if deploy.has_elements:
         metadata.update(tags=','.join(FRAME_TAGS), frame_seconds=repr(WIN_S / 100))
+    if kind is WithAtlas:
+        tree = getattr(models[0], 'tree_readout', models[0])
+        metadata.update(atlas_places=','.join(tree.place_names))
     for key, value in metadata.items():
         entry = model.metadata_props.add()
         entry.key, entry.value = key, value
@@ -421,8 +478,12 @@ def shorten_names(model):
 
 
 # ------------------------------------------------------------------------- the spectrogram part
-def _split_dft(n_fft, hop, bin_lo, bin_hi, n_frames):
-    """`front/padded` (B, N') -> `power` (B, frames, bins) by a DFT in two stages.
+def _split_dft(
+    n_fft, hop, bin_lo, bin_hi, n_frames, prefix='split', signal='front/padded', output='power',
+    window=None,
+):  # fmt: skip
+    """`signal` (B, N') -> `output` (B, frames, bins) by a DFT in two stages (N' = window +
+    (frames - 1) * hop; every name it creates starts with `prefix`).
 
     With n_fft = a * b, sample n = b m + r of a frame and bin k = q + a j:
 
@@ -433,132 +494,190 @@ def _split_dft(n_fft, hop, bin_lo, bin_hi, n_frames):
     grouped convolution over the blocks (one group per r, kernel a blocks, stride hop / b), with
     the window and the phase in its kernels. Stage two: one matrix product over r, of which only
     the j that reach a kept bin are computed. The real parts of all j come out as the first half of
-    the rows, the imaginary parts as the second."""
+    the rows, the imaginary parts as the second.
+
+    `window` > n_fft (`layers/stft_power.py`): a frame is `window` samples under a Hann window of
+    that length and the spectrum is still taken at the n_fft frequencies. Only stage one changes:
+    m runs over window / b blocks instead of a (the phase repeats every a blocks)."""
     a = b = int(round(np.sqrt(n_fft)))
-    assert a * b == n_fft and hop % b == 0, (
-        'the split DFT needs n_fft = b * b and a hop that is a multiple of b'
+    window = window or n_fft
+    assert a * b == n_fft and hop % b == 0 and window % n_fft == 0, (
+        'the split DFT needs n_fft = b * b, a hop that is a multiple of b and a window that is a multiple of n_fft'
     )
+    n_blocks = window // b
     j_lo, j_hi = bin_lo // a, (bin_hi - 1) // a + 1
     n_j = j_hi - j_lo
     constant = lambda name, value, kind: numpy_helper.from_array(np.array(value, kind), name)
     initializers = [
-        constant('split/zero', 0, np.int64),
-        constant('split/one', 1, np.int64),
-        constant('split/a', a, np.int64),
-        constant('split/b', b, np.int64),
-        constant('split/n_fft', n_fft, np.int64),
-        constant('split/j_lo', j_lo, np.int64),
-        constant('split/j_hi', j_hi, np.int64),
-        constant('split/axis1', [1], np.int64),
-        constant('split/axis2', [2], np.int64),
-        constant('split/axes12', [1, 2], np.int64),
-        constant('split/axes013', [0, 1, 3], np.int64),
-        constant('split/blocks_shape', [0, -1, b], np.int64),
-        constant('split/kernel_shape', [2 * a * b, 1, a], np.int64),
-        constant('split/rows_shape', [0, 2 * b, -1], np.int64),
-        constant('split/half_shape', [n_j, 2 * b], np.int64),
-        constant('split/parts_shape', [0, n_j, a, n_frames], np.int64),
-        constant('split/bins_shape', [0, n_frames, -1], np.int64),
-        constant('split/from', [bin_lo - a * j_lo], np.int64),
-        constant('split/to', [bin_hi - a * j_lo], np.int64),
-        constant('split/half', 0.5, np.float64),
-        constant('split/turn_n', 2 * np.pi / n_fft, np.float64),
-        constant('split/turn_b', 2 * np.pi / b, np.float64),
+        constant(f'{prefix}/zero', 0, np.int64),
+        constant(f'{prefix}/one', 1, np.int64),
+        constant(f'{prefix}/a', a, np.int64),
+        constant(f'{prefix}/b', b, np.int64),
+        constant(f'{prefix}/n_blocks', n_blocks, np.int64),
+        constant(f'{prefix}/n_fft', n_fft, np.int64),
+        constant(f'{prefix}/j_lo', j_lo, np.int64),
+        constant(f'{prefix}/j_hi', j_hi, np.int64),
+        constant(f'{prefix}/axis1', [1], np.int64),
+        constant(f'{prefix}/axis2', [2], np.int64),
+        constant(f'{prefix}/axes12', [1, 2], np.int64),
+        constant(f'{prefix}/axes013', [0, 1, 3], np.int64),
+        constant(f'{prefix}/blocks_shape', [0, -1, b], np.int64),
+        constant(f'{prefix}/kernel_shape', [2 * a * b, 1, n_blocks], np.int64),
+        constant(f'{prefix}/rows_shape', [0, 2 * b, -1], np.int64),
+        constant(f'{prefix}/half_shape', [n_j, 2 * b], np.int64),
+        constant(f'{prefix}/parts_shape', [0, n_j, a, n_frames], np.int64),
+        constant(f'{prefix}/bins_shape', [0, n_frames, -1], np.int64),
+        constant(f'{prefix}/from', [bin_lo - a * j_lo], np.int64),
+        constant(f'{prefix}/to', [bin_hi - a * j_lo], np.int64),
+        constant(f'{prefix}/half', 0.5, np.float64),
+        constant(f'{prefix}/turn_n', 2 * np.pi / n_fft, np.float64),
+        constant(f'{prefix}/turn_window', 2 * np.pi / window, np.float64),
+        constant(f'{prefix}/turn_b', 2 * np.pi / b, np.float64),
     ]
     cast = lambda x, out, kind: helper.make_node('Cast', [x], [out], to=kind)
     nodes = [
-        helper.make_node('Range', ['split/zero', 'split/a', 'split/one'], ['split/m']),  # also q
-        helper.make_node('Range', ['split/zero', 'split/b', 'split/one'], ['split/r']),
-        helper.make_node('Range', ['split/j_lo', 'split/j_hi', 'split/one'], ['split/j']),
-        # the signal as b channels of blocks
-        helper.make_node('Reshape', ['front/padded', 'split/blocks_shape'], ['split/blocks']),
         helper.make_node(
-            'Transpose', ['split/blocks'], ['split/channels'], perm=[0, 2, 1]
+            'Range', [f'{prefix}/zero', f'{prefix}/n_blocks', f'{prefix}/one'], [f'{prefix}/m']
+        ),
+        helper.make_node(
+            'Range', [f'{prefix}/zero', f'{prefix}/a', f'{prefix}/one'], [f'{prefix}/q']
+        ),
+        helper.make_node(
+            'Range', [f'{prefix}/zero', f'{prefix}/b', f'{prefix}/one'], [f'{prefix}/r']
+        ),
+        helper.make_node(
+            'Range', [f'{prefix}/j_lo', f'{prefix}/j_hi', f'{prefix}/one'], [f'{prefix}/j']
+        ),
+        # the signal as b channels of blocks
+        helper.make_node('Reshape', [signal, f'{prefix}/blocks_shape'], [f'{prefix}/blocks']),
+        helper.make_node(
+            'Transpose', [f'{prefix}/blocks'], [f'{prefix}/channels'], perm=[0, 2, 1]
         ),  # (B, r, N'/b)
         # stage-one kernels (r, real | imaginary, q, m) -> (b * 2 a, 1, a)
-        helper.make_node('Mul', ['split/m', 'split/b'], ['split/bm']),
-        helper.make_node('Unsqueeze', ['split/r', 'split/axis1'], ['split/r_column']),
+        helper.make_node('Mul', [f'{prefix}/m', f'{prefix}/b'], [f'{prefix}/bm']),
+        helper.make_node('Unsqueeze', [f'{prefix}/r', f'{prefix}/axis1'], [f'{prefix}/r_column']),
         helper.make_node(
-            'Add', ['split/r_column', 'split/bm'], ['split/sample']
+            'Add', [f'{prefix}/r_column', f'{prefix}/bm'], [f'{prefix}/sample']
         ),  # (r, m): b m + r
         helper.make_node(
-            'Unsqueeze', ['split/sample', 'split/axes12'], ['split/sample4']
+            'Unsqueeze', [f'{prefix}/sample', f'{prefix}/axes12'], [f'{prefix}/sample4']
         ),  # (r, 1, 1, m)
-        helper.make_node('Unsqueeze', ['split/m', 'split/axes013'], ['split/q4']),  # (1, 1, q, 1)
         helper.make_node(
-            'Mul', ['split/sample4', 'split/q4'], ['split/first_product']
+            'Unsqueeze', [f'{prefix}/q', f'{prefix}/axes013'], [f'{prefix}/q4']
+        ),  # (1, 1, q, 1)
+        helper.make_node(
+            'Mul', [f'{prefix}/sample4', f'{prefix}/q4'], [f'{prefix}/first_product']
         ),  # (r, 1, q, m)
-        helper.make_node('Mod', ['split/first_product', 'split/n_fft'], ['split/first_mod']),
-        cast('split/first_mod', 'split/first_real', TensorProto.DOUBLE),
-        helper.make_node('Mul', ['split/first_real', 'split/turn_n'], ['split/first_phase']),
-        cast('split/sample4', 'split/sample_real', TensorProto.DOUBLE),
-        helper.make_node('Mul', ['split/sample_real', 'split/turn_n'], ['split/window_phase']),
-        helper.make_node('Cos', ['split/window_phase'], ['split/window_cos']),
-        helper.make_node('Mul', ['split/window_cos', 'split/half'], ['split/window_half']),
         helper.make_node(
-            'Sub', ['split/half', 'split/window_half'], ['split/window']
-        ),  # periodic Hann
-        helper.make_node('Cos', ['split/first_phase'], ['split/first_cos']),
-        helper.make_node('Sin', ['split/first_phase'], ['split/first_sin']),
-        helper.make_node('Neg', ['split/first_sin'], ['split/first_minus_sin']),
-        helper.make_node(
-            'Concat', ['split/first_cos', 'split/first_minus_sin'], ['split/first_both'], axis=1
+            'Mod', [f'{prefix}/first_product', f'{prefix}/n_fft'], [f'{prefix}/first_mod']
         ),
-        helper.make_node('Mul', ['split/first_both', 'split/window'], ['split/first64']),
-        cast('split/first64', 'split/first4', TensorProto.FLOAT),
-        helper.make_node('Reshape', ['split/first4', 'split/kernel_shape'], ['split/first']),
+        cast(f'{prefix}/first_mod', f'{prefix}/first_real', TensorProto.DOUBLE),
         helper.make_node(
-            'Conv', ['split/channels', 'split/first'], ['split/w'], group=b, strides=[hop // b]
+            'Mul', [f'{prefix}/first_real', f'{prefix}/turn_n'], [f'{prefix}/first_phase']
+        ),
+        cast(f'{prefix}/sample4', f'{prefix}/sample_real', TensorProto.DOUBLE),
+        helper.make_node(
+            'Mul', [f'{prefix}/sample_real', f'{prefix}/turn_window'], [f'{prefix}/window_phase']
+        ),
+        helper.make_node('Cos', [f'{prefix}/window_phase'], [f'{prefix}/window_cos']),
+        helper.make_node(
+            'Mul', [f'{prefix}/window_cos', f'{prefix}/half'], [f'{prefix}/window_half']
+        ),
+        helper.make_node(
+            'Sub', [f'{prefix}/half', f'{prefix}/window_half'], [f'{prefix}/window']
+        ),  # periodic Hann
+        helper.make_node('Cos', [f'{prefix}/first_phase'], [f'{prefix}/first_cos']),
+        helper.make_node('Sin', [f'{prefix}/first_phase'], [f'{prefix}/first_sin']),
+        helper.make_node('Neg', [f'{prefix}/first_sin'], [f'{prefix}/first_minus_sin']),
+        helper.make_node(
+            'Concat',
+            [f'{prefix}/first_cos', f'{prefix}/first_minus_sin'],
+            [f'{prefix}/first_both'],
+            axis=1,
+        ),
+        helper.make_node(
+            'Mul', [f'{prefix}/first_both', f'{prefix}/window'], [f'{prefix}/first64']
+        ),
+        cast(f'{prefix}/first64', f'{prefix}/first4', TensorProto.FLOAT),
+        helper.make_node(
+            'Reshape', [f'{prefix}/first4', f'{prefix}/kernel_shape'], [f'{prefix}/first']
+        ),
+        helper.make_node(
+            'Conv',
+            [f'{prefix}/channels', f'{prefix}/first'],
+            [f'{prefix}/w'],
+            group=b,
+            strides=[hop // b],
         ),  # (B, r * 2 * q, F)
         # stage-two matrix ((real | imaginary) j, (r, real | imaginary))
-        helper.make_node('Unsqueeze', ['split/j', 'split/axis1'], ['split/j_column']),
-        helper.make_node('Mul', ['split/j_column', 'split/r'], ['split/second_product']),  # (j, r)
-        helper.make_node('Mod', ['split/second_product', 'split/b'], ['split/second_mod']),
-        cast('split/second_mod', 'split/second_real', TensorProto.DOUBLE),
-        helper.make_node('Mul', ['split/second_real', 'split/turn_b'], ['split/second_phase']),
-        helper.make_node('Cos', ['split/second_phase'], ['split/cos']),
-        helper.make_node('Sin', ['split/second_phase'], ['split/sin']),
-        helper.make_node('Neg', ['split/sin'], ['split/minus_sin']),
-        helper.make_node('Unsqueeze', ['split/cos', 'split/axis2'], ['split/cos3']),
-        helper.make_node('Unsqueeze', ['split/sin', 'split/axis2'], ['split/sin3']),
-        helper.make_node('Unsqueeze', ['split/minus_sin', 'split/axis2'], ['split/minus_sin3']),
+        helper.make_node('Unsqueeze', [f'{prefix}/j', f'{prefix}/axis1'], [f'{prefix}/j_column']),
         helper.make_node(
-            'Concat', ['split/cos3', 'split/sin3'], ['split/real_rows3'], axis=2
+            'Mul', [f'{prefix}/j_column', f'{prefix}/r'], [f'{prefix}/second_product']
+        ),  # (j, r)
+        helper.make_node(
+            'Mod', [f'{prefix}/second_product', f'{prefix}/b'], [f'{prefix}/second_mod']
+        ),
+        cast(f'{prefix}/second_mod', f'{prefix}/second_real', TensorProto.DOUBLE),
+        helper.make_node(
+            'Mul', [f'{prefix}/second_real', f'{prefix}/turn_b'], [f'{prefix}/second_phase']
+        ),
+        helper.make_node('Cos', [f'{prefix}/second_phase'], [f'{prefix}/cos']),
+        helper.make_node('Sin', [f'{prefix}/second_phase'], [f'{prefix}/sin']),
+        helper.make_node('Neg', [f'{prefix}/sin'], [f'{prefix}/minus_sin']),
+        helper.make_node('Unsqueeze', [f'{prefix}/cos', f'{prefix}/axis2'], [f'{prefix}/cos3']),
+        helper.make_node('Unsqueeze', [f'{prefix}/sin', f'{prefix}/axis2'], [f'{prefix}/sin3']),
+        helper.make_node(
+            'Unsqueeze', [f'{prefix}/minus_sin', f'{prefix}/axis2'], [f'{prefix}/minus_sin3']
+        ),
+        helper.make_node(
+            'Concat', [f'{prefix}/cos3', f'{prefix}/sin3'], [f'{prefix}/real_rows3'], axis=2
         ),  # (j, r, 2)
         helper.make_node(
-            'Concat', ['split/minus_sin3', 'split/cos3'], ['split/imag_rows3'], axis=2
+            'Concat', [f'{prefix}/minus_sin3', f'{prefix}/cos3'], [f'{prefix}/imag_rows3'], axis=2
         ),
-        helper.make_node('Reshape', ['split/real_rows3', 'split/half_shape'], ['split/real_rows']),
-        helper.make_node('Reshape', ['split/imag_rows3', 'split/half_shape'], ['split/imag_rows']),
         helper.make_node(
-            'Concat', ['split/real_rows', 'split/imag_rows'], ['split/second64'], axis=0
+            'Reshape', [f'{prefix}/real_rows3', f'{prefix}/half_shape'], [f'{prefix}/real_rows']
         ),
-        cast('split/second64', 'split/second', TensorProto.FLOAT),  # (2 j, 2 b)
         helper.make_node(
-            'Reshape', ['split/w', 'split/rows_shape'], ['split/w_rows']
+            'Reshape', [f'{prefix}/imag_rows3', f'{prefix}/half_shape'], [f'{prefix}/imag_rows']
+        ),
+        helper.make_node(
+            'Concat', [f'{prefix}/real_rows', f'{prefix}/imag_rows'], [f'{prefix}/second64'], axis=0
+        ),
+        cast(f'{prefix}/second64', f'{prefix}/second', TensorProto.FLOAT),  # (2 j, 2 b)
+        helper.make_node(
+            'Reshape', [f'{prefix}/w', f'{prefix}/rows_shape'], [f'{prefix}/w_rows']
         ),  # (B, (r, re|im), q * F)
         helper.make_node(
-            'MatMul', ['split/second', 'split/w_rows'], ['split/x_rows']
+            'MatMul', [f'{prefix}/second', f'{prefix}/w_rows'], [f'{prefix}/x_rows']
         ),  # (B, (re|im, j), q * F)
-        helper.make_node('Split', ['split/x_rows'], ['split/x_re', 'split/x_im'], axis=1),
-        helper.make_node('Mul', ['split/x_re', 'split/x_re'], ['split/x_re2']),
-        helper.make_node('Mul', ['split/x_im', 'split/x_im'], ['split/x_im2']),
         helper.make_node(
-            'Add', ['split/x_re2', 'split/x_im2'], ['split/power_rows']
+            'Split', [f'{prefix}/x_rows'], [f'{prefix}/x_re', f'{prefix}/x_im'], axis=1
+        ),
+        helper.make_node('Mul', [f'{prefix}/x_re', f'{prefix}/x_re'], [f'{prefix}/x_re2']),
+        helper.make_node('Mul', [f'{prefix}/x_im', f'{prefix}/x_im'], [f'{prefix}/x_im2']),
+        helper.make_node(
+            'Add', [f'{prefix}/x_re2', f'{prefix}/x_im2'], [f'{prefix}/power_rows']
         ),  # (B, j, q * F)
-        helper.make_node('Reshape', ['split/power_rows', 'split/parts_shape'], ['split/power_jqf']),
-        helper.make_node('Transpose', ['split/power_jqf'], ['split/power_fjq'], perm=[0, 3, 1, 2]),
         helper.make_node(
-            'Reshape', ['split/power_fjq', 'split/bins_shape'], ['split/power_all']
+            'Reshape', [f'{prefix}/power_rows', f'{prefix}/parts_shape'], [f'{prefix}/power_jqf']
+        ),
+        helper.make_node(
+            'Transpose', [f'{prefix}/power_jqf'], [f'{prefix}/power_fjq'], perm=[0, 3, 1, 2]
+        ),
+        helper.make_node(
+            'Reshape', [f'{prefix}/power_fjq', f'{prefix}/bins_shape'], [f'{prefix}/power_all']
         ),  # bin a j + q
         helper.make_node(
-            'Slice', ['split/power_all', 'split/from', 'split/to', 'split/axis2'], ['power']
+            'Slice',
+            [f'{prefix}/power_all', f'{prefix}/from', f'{prefix}/to', f'{prefix}/axis2'],
+            [output],
         ),
     ]
     return nodes, initializers
 
 
-def stft_front(n_fft, hop, bin_lo, bin_hi, kind='split', n_samples=WINDOW_SAMPLES):
+def stft_front(n_fft, hop, bin_lo, bin_hi, kind='split', n_samples=WINDOW_SAMPLES, window=None):
     """Nodes for waveform (B, N) -> `power` (B, frames, bins): peak to 0.5, the padding of
     `layers/stft_power.py` (so that there are exactly N / hop frames), the windowed DFT of the
     bins kept. `kind`:
@@ -569,9 +688,15 @@ def stft_front(n_fft, hop, bin_lo, bin_hi, kind='split', n_samples=WINDOW_SAMPLE
               graph, so nothing is stored.
     'conv'    two convolutions whose kernels (bins, n_fft) are computed in the graph.
     'native'  the ONNX `STFT` operator (slow in ONNX Runtime).
+
+    `window`: samples of audio in one frame when that is more than n_fft ('split' only).
     """
-    left = (n_fft - hop) // 2
-    right = (n_fft - hop) - left
+    window = window or n_fft
+    assert window == n_fft or kind == 'split', (
+        'only the split DFT writes a window longer than n_fft'
+    )
+    left = (window - hop) // 2
+    right = (window - hop) - left
     constant = lambda name, value, kind: numpy_helper.from_array(np.array(value, kind), name)
     initializers = [
         constant('front/floor', 1e-6, np.float32),
@@ -587,7 +712,9 @@ def stft_front(n_fft, hop, bin_lo, bin_hi, kind='split', n_samples=WINDOW_SAMPLE
         helper.make_node('Pad', ['front/wave', 'front/pads'], ['front/padded']),
     ]
     if kind == 'split':
-        split_nodes, split_initializers = _split_dft(n_fft, hop, bin_lo, bin_hi, n_samples // hop)
+        split_nodes, split_initializers = _split_dft(
+            n_fft, hop, bin_lo, bin_hi, n_samples // hop, window=window
+        )
         return nodes + split_nodes, initializers + split_initializers
     if kind == 'native':
         initializers += [
@@ -674,15 +801,131 @@ def stft_front(n_fft, hop, bin_lo, bin_hi, kind='split', n_samples=WINDOW_SAMPLE
     return nodes, initializers
 
 
-def join(classifier, classifier_deploy, detector=None, threshold=0.5, stft='split'):
+def streaming_front(n_fft, hop, bin_lo, bin_hi, advance, n_samples=WINDOW_SAMPLES, window=None):
+    """The spectrogram of a window that starts `advance` samples after the previous one, reusing
+    the previous one's frames.
+
+    Graph inputs besides `waveform` (1, N): `previous_power` (1, interior frames, bins), the
+    output `power_state` of the call before, and `fresh` (bool): True for the first window of a
+    stream (or after a gap), when there is nothing to reuse and every frame is computed.
+
+    A frame that lies wholly inside the window does not depend on where the window starts, so
+    it is the same frame, `advance / hop` places earlier, in the next window. Only the frames at
+    the two ends differ from window to window: they reach into the zero padding. Per call that
+    leaves the padded frames at the left end and the new audio plus the padded frames at the
+    right end to compute: 44 of 400 frames at an advance of 0.4 s.
+
+    The window is scaled to a peak of 0.5 before the STFT in the ordinary front. Scaling the
+    samples by c scales the power by c^2, so the frames are kept unscaled and the window's own
+    factor is applied at the end: the reused frames then need no correction when the peak moves.
+
+    Returns (nodes, initializers, number of interior frames).
+    """
+    assert advance % hop == 0, 'the window has to advance by whole frames'
+    window = window or n_fft  # samples of audio in one frame
+    left = (window - hop) // 2
+    right = (window - hop) - left
+    n_frames, shift = n_samples // hop, advance // hop
+    n_left, n_right = -(-left // hop), -(-right // hop)  # frames that reach into the padding
+    interior = n_frames - n_left - n_right
+    first_new = n_frames - n_right - shift  # the first frame the previous window did not have
+    constant = lambda name, value, kind: numpy_helper.from_array(np.array(value, kind), name)
+
+    # --- the first window of a stream: every frame
+    full_nodes, full_initializers = _split_dft(
+        n_fft, hop, bin_lo, bin_hi, n_frames, 'full', 'full/padded', 'full/raw', window
+    )
+    full_nodes.insert(0, helper.make_node('Pad', ['waveform', 'full/pads'], ['full/padded']))
+    full_initializers.append(constant('full/pads', [0, left, 0, right], np.int64))
+
+    # --- every later window: the padded frames at both ends and the frames of the new audio
+    left_samples = (n_left - 1) * hop + window - left
+    right_start = first_new * hop - left
+    left_nodes, left_initializers = _split_dft(
+        n_fft, hop, bin_lo, bin_hi, n_left, 'left', 'left/padded', 'left/raw', window
+    )
+    right_nodes, right_initializers = _split_dft(
+        n_fft, hop, bin_lo, bin_hi, n_frames - first_new, 'right', 'right/padded', 'right/raw',
+        window,
+    )  # fmt: skip
+    part_initializers = left_initializers + right_initializers + [
+        constant('part/axis1', [1], np.int64),
+        constant('part/zero', [0], np.int64),
+        constant('part/left_end', [left_samples], np.int64),
+        constant('part/right_start', [right_start], np.int64),
+        constant('part/end', [n_samples], np.int64),
+        constant('part/left_pads', [0, left, 0, 0], np.int64),
+        constant('part/right_pads', [0, 0, 0, right], np.int64),
+        constant('part/shift', [shift], np.int64),
+        constant('part/interior', [interior], np.int64),
+    ]  # fmt: skip
+    part_nodes = [
+        helper.make_node('Slice', ['waveform', 'part/zero', 'part/left_end', 'part/axis1'], ['part/left_wave']),
+        helper.make_node('Pad', ['part/left_wave', 'part/left_pads'], ['left/padded']),
+        helper.make_node('Slice', ['waveform', 'part/right_start', 'part/end', 'part/axis1'], ['part/right_wave']),
+        helper.make_node('Pad', ['part/right_wave', 'part/right_pads'], ['right/padded']),
+        *left_nodes,
+        *right_nodes,
+        helper.make_node('Slice', ['previous_power', 'part/shift', 'part/interior', 'part/axis1'], ['part/kept']),
+        helper.make_node('Concat', ['left/raw', 'part/kept', 'right/raw'], ['part/raw'], axis=1),
+    ]  # fmt: skip
+    shape = [1, n_frames, bin_hi - bin_lo]
+    then_branch = helper.make_graph(
+        full_nodes, 'every_frame', [], [helper.make_tensor_value_info('full/raw', TensorProto.FLOAT, shape)],
+        full_initializers,
+    )  # fmt: skip
+    else_branch = helper.make_graph(
+        part_nodes, 'new_frames', [], [helper.make_tensor_value_info('part/raw', TensorProto.FLOAT, shape)],
+        part_initializers,
+    )  # fmt: skip
+    initializers = [
+        constant('front/floor', 1e-6, np.float32),
+        constant('front/half', 0.5, np.float32),
+        constant('front/axis1', [1], np.int64),
+        constant('front/axis2', [2], np.int64),
+        constant('front/state_from', [n_left], np.int64),
+        constant('front/state_to', [n_frames - n_right], np.int64),
+    ]
+    nodes = [
+        helper.make_node('If', ['fresh'], ['front/raw_power'], then_branch=then_branch, else_branch=else_branch),
+        helper.make_node('Slice', ['front/raw_power', 'front/state_from', 'front/state_to', 'front/axis1'], ['power_state']),
+        helper.make_node('Abs', ['waveform'], ['front/abs']),
+        helper.make_node('ReduceMax', ['front/abs'], ['front/peak'], axes=[1], keepdims=1),
+        helper.make_node('Max', ['front/peak', 'front/floor'], ['front/peak_floor']),
+        helper.make_node('Div', ['front/half', 'front/peak_floor'], ['front/gain']),
+        helper.make_node('Mul', ['front/gain', 'front/gain'], ['front/gain2']),
+        helper.make_node('Unsqueeze', ['front/gain2', 'front/axis2'], ['front/gain3']),
+        helper.make_node('Mul', ['front/raw_power', 'front/gain3'], ['power']),
+    ]  # fmt: skip
+    return nodes, initializers, interior
+
+
+def join(
+    classifier,
+    classifier_deploy,
+    detector=None,
+    threshold=0.5,
+    stft='split',
+    advance=0,
+    one_window=False,
+):
     """One waveform graph: spectrogram once, then the classifier, or the detector and the
-    classifier behind an `If`."""
+    classifier behind an `If`. `advance` > 0 (samples): the streaming front, which reuses the
+    frames of the window `advance` samples earlier (`streaming_front`)."""
     opset, ir_version = list(classifier.opset_import), classifier.ir_version
     names = [output.name for output in classifier.graph.output]
     metadata = {entry.key: entry.value for entry in classifier.metadata_props}
-    nodes, initializers = stft_front(
-        classifier_deploy.n_fft, classifier_deploy.hop, *classifier_deploy.bins, kind=stft
-    )
+    bins = classifier_deploy.bins
+    if advance:
+        nodes, initializers, interior = streaming_front(
+            classifier_deploy.n_fft, classifier_deploy.hop, *bins, advance,
+            window=classifier_deploy.window,
+        )  # fmt: skip
+    else:
+        nodes, initializers = stft_front(
+            classifier_deploy.n_fft, classifier_deploy.hop, *bins, kind=stft,
+            window=classifier_deploy.window,
+        )  # fmt: skip
     if detector is None:
         prefixed = compose.add_prefix(classifier, 'cls/')
         nodes.append(helper.make_node('Identity', ['power'], ['cls/power']))
@@ -714,15 +957,26 @@ def join(classifier, classifier_deploy, detector=None, threshold=0.5, stft='spli
         nodes += gate_nodes
         initializers += gate_initializers
         metadata = gate_metadata
-    graph = helper.make_graph(
-        nodes, 'compact', [helper.make_tensor_value_info('waveform', TensorProto.FLOAT, ['batch', WINDOW_SAMPLES])],
-        outputs, initializers,
-    )  # fmt: skip
+    inputs = [
+        helper.make_tensor_value_info(
+            'waveform',
+            TensorProto.FLOAT,
+            [1 if (advance or one_window or detector is not None) else 'batch', WINDOW_SAMPLES],
+        )
+    ]
+    if advance:
+        state_shape = [1, interior, bins[1] - bins[0]]
+        inputs += [
+            helper.make_tensor_value_info('previous_power', TensorProto.FLOAT, state_shape),
+            helper.make_tensor_value_info('fresh', TensorProto.BOOL, []),
+        ]
+        outputs = list(outputs) + [
+            helper.make_tensor_value_info('power_state', TensorProto.FLOAT, state_shape)
+        ]
+        metadata.update(advance_samples=str(advance), state_frames=str(interior))
+    graph = helper.make_graph(nodes, 'compact', inputs, outputs, initializers)
     model = helper.make_model(graph, opset_imports=opset, ir_version=ir_version)
-    metadata.update(
-        input='waveform',
-        stft=stft,
-    )
+    metadata.update(input='waveform', stft='streaming' if advance else stft)
     for key, value in metadata.items():
         entry = model.metadata_props.add()
         entry.key, entry.value = key, value
@@ -749,11 +1003,57 @@ def _time(session, feed, repeats=20):
     return (time.perf_counter() - started) / repeats * 1000
 
 
+def check_stream(stream_bytes, ordinary_bytes, recording, advance, n_windows=150):
+    """Run the streaming graph over consecutive windows of a recording, the state passed from
+    call to call, and compare every window with the ordinary graph on the same samples."""
+    stream, ordinary = _session(stream_bytes), _session(ordinary_bytes)
+    names = [output.name for output in stream.get_outputs()]
+    state_shape = [dimension for dimension in stream.get_inputs()[1].shape]
+    state = np.zeros(state_shape, np.float32)
+    recording = np.asarray(recording, np.float32).reshape(-1)
+    n_windows = min(n_windows, (len(recording) - WINDOW_SAMPLES) // advance + 1)
+    worst, differs, ran = 0.0, 0, 0
+    stream_ms, ordinary_ms = {True: [], False: []}, {True: [], False: []}
+    for index in range(n_windows):
+        window = recording[index * advance : index * advance + WINDOW_SAMPLES][None]
+        feed = {'waveform': window, 'previous_power': state, 'fresh': np.array(index == 0)}
+        started = time.perf_counter()
+        got = dict(zip(names, stream.run(None, feed)))
+        took = time.perf_counter() - started
+        started = time.perf_counter()
+        want = dict(
+            zip([o.name for o in ordinary.get_outputs()], ordinary.run(None, {'waveform': window}))
+        )
+        took_ordinary = time.perf_counter() - started
+        state = got['power_state']
+        classified = bool(got.get('classified', True))
+        assert classified == bool(want.get('classified', True)), (
+            f'window {index}: the gates disagree'
+        )
+        ran += classified
+        if index:  # the first call computes everything
+            stream_ms[classified].append(1000 * took)
+            ordinary_ms[classified].append(1000 * took_ordinary)
+        if classified:
+            worst = max(worst, float(np.abs(got['probs'] - want['probs']).max()))
+            differs += int(got['probs'][0].argmax() != want['probs'][0].argmax())
+    text = lambda values: f'{np.median(values):.2f} ms' if values else 'no such window'
+    print(f'streaming over {n_windows} windows {advance} samples apart: the classifier ran for {ran}; against the '
+          f'ordinary graph the largest difference of a class probability is {worst:.1e}, another class named for '
+          f'{differs} windows')  # fmt: skip
+    print(f'one window, one thread: streaming {text(stream_ms[True])} with a song, {text(stream_ms[False])} without; '
+          f'ordinary {text(ordinary_ms[True])} and {text(ordinary_ms[False])}')  # fmt: skip
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('classifier')
     parser.add_argument('out')
     parser.add_argument('--detector')
+    parser.add_argument(
+        '--tree-readout',
+        help='a tree read-out fitted on the classifier (tools/fit_tree_readout.py): adds the output `atlas`',
+    )
     parser.add_argument('--threshold', type=float, default=0.5)
     parser.add_argument(
         '--round-bits', type=int, default=0, help='round the weights to this many bits first'
@@ -764,13 +1064,28 @@ def main():
     )  # fmt: skip
     parser.add_argument('--stft', choices=['split', 'conv', 'native'], default='split')
     parser.add_argument('--fixed-map', action='store_true')
+    parser.add_argument(
+        '--one-window', action='store_true',
+        help='the graph takes exactly one window: smaller and a little faster (always so with a detector or streaming)',
+    )  # fmt: skip
     parser.add_argument('--check-windows')
+    parser.add_argument(
+        '--advance-seconds', type=float, default=0.0,
+        help='write the STREAMING graph for windows this far apart (0.4): it takes and returns the spectrogram state',
+    )  # fmt: skip
+    parser.add_argument(
+        '--check-recording', help='a recording (.npy, 32 kHz) to run the streaming graph over'
+    )
     arguments = parser.parse_args()
     torch.set_num_threads(int(os.environ.get('THREADS', 2)))
 
-    classifiers = [bake_weights(load_model(path)) for path in run_checkpoints(arguments.classifier)]
+    several = lambda spec: [path for item in spec.split(',') for path in run_checkpoints(item)]
+    classifiers = [bake_weights(load_model(path)) for path in several(arguments.classifier)]
+    if arguments.tree_readout:
+        assert len(classifiers) == 1, 'a tree read-out belongs to one model'
+        classifiers[0].tree_readout = load_model(arguments.tree_readout)  # rounded with the rest
     detectors = (
-        [bake_weights(load_model(path)) for path in run_checkpoints(arguments.detector)]
+        [bake_weights(load_model(path)) for path in several(arguments.detector)]
         if arguments.detector
         else []
     )
@@ -786,7 +1101,8 @@ def main():
             round_weights(copy.deepcopy(m), arguments.detector_round_bits) for m in detectors
         ]
 
-    classifier, classifier_deploy = network_graph(classifiers, arguments.fixed_map)
+    one_window = arguments.one_window or bool(detectors) or bool(arguments.advance_seconds)
+    classifier, classifier_deploy = network_graph(classifiers, arguments.fixed_map, one_window)
     report = lambda name, result, saved: print(
         f'{name}: {result[0]} weight tensors ({result[1]:,} weights) stored as packed integers in {result[2] / 1e3:.1f} kB; '
         f'sparse constants save {saved / 1e3:.0f} kB'
@@ -795,23 +1111,46 @@ def main():
     report('classifier', integer_weights(classifier), sparse_constants(classifier))
     detector = None
     if detectors:
-        detector, detector_deploy = network_graph(detectors)
-        same = (detector_deploy.n_fft, detector_deploy.hop, detector_deploy.bins) == (
-            classifier_deploy.n_fft, classifier_deploy.hop, classifier_deploy.bins,
+        detector, detector_deploy = network_graph(detectors, one_window=one_window)
+        same = (detector_deploy.n_fft, detector_deploy.hop, detector_deploy.bins, detector_deploy.window) == (
+            classifier_deploy.n_fft, classifier_deploy.hop, classifier_deploy.bins, classifier_deploy.window,
         )  # fmt: skip
         assert same, (
             "the detector does not read the classifier's STFT frames: train it with frame_pool (model/band_tcn.py)"
         )
         faster_nodes(detector)
         report('detector', integer_weights(detector), sparse_constants(detector))
-    model = join(classifier, classifier_deploy, detector, arguments.threshold, arguments.stft)
-    data = model.SerializeToString()
+    again = lambda graph: (
+        None if graph is None else onnx.load_from_string(graph.SerializeToString())
+    )
+    model = join(
+        again(classifier),
+        classifier_deploy,
+        again(detector),
+        arguments.threshold,
+        arguments.stft,
+        one_window=one_window,
+    )
+    data = written = model.SerializeToString()
+    if arguments.advance_seconds:
+        advance = int(round(arguments.advance_seconds * SR))
+        stream = join(
+            classifier,
+            classifier_deploy,
+            detector,
+            arguments.threshold,
+            advance=advance,
+            one_window=True,
+        )
+        written = stream.SerializeToString()
+        if arguments.check_recording:
+            check_stream(written, data, np.load(arguments.check_recording), advance)
     with open(arguments.out, 'wb') as file:
-        file.write(data)
+        file.write(written)
     with gzip.open(arguments.out + '.gz', 'wb', compresslevel=9) as file:
-        file.write(data)
+        file.write(written)
     print(
-        f'{arguments.out}: {len(data) / 1e3:.0f} kB; gzip {os.path.getsize(arguments.out + ".gz") / 1e3:.0f} kB'
+        f'{arguments.out}: {len(written) / 1e3:.0f} kB; gzip {os.path.getsize(arguments.out + ".gz") / 1e3:.0f} kB'
     )
 
     # --- checks against the PyTorch models with their original float weights and FFT front-end

@@ -8,6 +8,8 @@
    the outputs of the PyTorch model, and its weights are stored as packed integers.
 3. A detector on the classifier's frames in front of it: the gate opens and closes, and the
    outputs agree with the two models run separately.
+4. The streaming graph, fed consecutive windows 0.4 s apart with its spectrogram state passed
+   on, gives the outputs of the ordinary graph on the same samples.
 """
 
 import numpy as np
@@ -120,8 +122,41 @@ def copy_of(model):
     return onnx.load_from_string(model.SerializeToString())
 
 
+def check_stream():
+    torch.manual_seed(2)
+    advance, n_windows = 12800, 6
+    classifier_graph, deploy = network_graph([small_classifier()])
+    ordinary = session(join(copy_of(classifier_graph), deploy))
+    stream = session(join(copy_of(classifier_graph), deploy, advance=advance))
+    names = [output.name for output in stream.get_outputs()]
+    audio = (torch.randn(WINDOW_SAMPLES + advance * (n_windows - 1)) * 0.1).clamp(-1, 1).numpy()
+    audio[30000:30400] *= (
+        6  # a loud click: the peak of the window, and so its scaling, changes as it passes
+    )
+    state, worst = np.zeros([1, 396, 303], np.float32), 0.0
+    for index in range(n_windows):
+        window = audio[index * advance : index * advance + WINDOW_SAMPLES][None]
+        got = dict(
+            zip(
+                names,
+                stream.run(
+                    None,
+                    {'waveform': window, 'previous_power': state, 'fresh': np.array(index == 0)},
+                ),
+            )
+        )
+        want = ordinary.run(None, {'waveform': window})[0]
+        state = got['power_state']
+        worst = max(worst, float(np.abs(got['probs'] - want).max()))
+    assert worst < 1e-4, worst
+    print(
+        f'streaming, {n_windows} windows {advance} samples apart: largest difference to the ordinary graph {worst:.1e}'
+    )
+
+
 if __name__ == '__main__':
     check_fronts()
     check_weights()
     check_gate()
+    check_stream()
     print('all checks passed')
