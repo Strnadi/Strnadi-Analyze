@@ -29,7 +29,11 @@ the one the graph was exported with. The answers are those of the two graphs sid
 
 Environment: MODEL_PATH, MODEL_LABELS, MIN_CONFIDENCE_PERCENT, MIN_REPRESENTANT_CONFIDENCE_PERCENT,
 MIN_ELEMENT_CONFIDENCE_PERCENT, DETECTOR_PATH (optional ONNX graph of a small song detector: the
-classifier then only sees the windows it flags), DETECTOR_THRESHOLD_PERCENT, THREADS, MODEL_LOG_FILE (optional second log target, tailed by the Vast.ai worker).
+classifier then only sees the windows it flags), DETECTOR_THRESHOLD_PERCENT, THREADS, MODEL_LOG_FILE (optional second log target, tailed by the Vast.ai worker),
+SONG_VOTING (`peak`, the default: a window votes once, where its attention is highest; `curve`:
+with every frame of its attention, which finds more of the annotated songs and fewer detections
+beside them, `serving/scan.py`), REQUIRE_ELEMENTS (`1`: with a graph that tags elements, a song
+is reported only where the tag track holds at least one of its elements).
 """
 
 import base64
@@ -72,6 +76,8 @@ def classifier():
             min_element_confidence=float(os.environ.get('MIN_ELEMENT_CONFIDENCE_PERCENT', 0)) / 100,
             detector_path=os.environ.get('DETECTOR_PATH') or None,
             detector_threshold=float(os.environ.get('DETECTOR_THRESHOLD_PERCENT', 50)) / 100,
+            voting=os.environ.get('SONG_VOTING', 'peak'),
+            require_elements=os.environ.get('REQUIRE_ELEMENTS', '0') not in ('0', '', 'false'),
         )
     return _classifier
 

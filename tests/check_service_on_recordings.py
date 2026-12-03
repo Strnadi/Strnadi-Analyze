@@ -11,8 +11,12 @@ With a graph that tags elements, the elements the service returns for each song 
 with the ornithologists' times as well: the start of the terminal part, the song's start and end,
 and the number of terminal elements. These come from the tag track stitched over the whole
 recording, not from single windows as in `evaluation/element_frames.py`.
+
+`SONG_VOTING=curve` in the environment runs the service with curve voting (`serving/scan.py`), as
+it does for `serving/app.py`.
 """
 
+import os
 import sys
 import time
 
@@ -29,10 +33,20 @@ def main():
     min_element = float(sys.argv[3]) if len(sys.argv) > 3 else 0.0
     detector = sys.argv[4] if len(sys.argv) > 4 else None
     classifier = SongClassifier(
-        model_path, CLASSES, threads=4, min_element_confidence=min_element, detector_path=detector
+        model_path,
+        CLASSES,
+        threads=4,
+        min_element_confidence=min_element,
+        detector_path=detector,
+        voting=os.environ.get('SONG_VOTING', 'peak'),
+        require_elements=os.environ.get('REQUIRE_ELEMENTS', '0') not in ('0', '', 'false'),
     )
     windows, classified, seconds = 0, 0, 0.0
-    print('scanning with attention voting' if classifier.has_attention else 'segmenter fallback')
+    print(
+        f'scanning with attention voting ({classifier.voting})'
+        if classifier.has_attention
+        else 'segmenter fallback'
+    )
 
     songs = read_table('data/vizina_eval.csv')
     songs = songs[songs.split == 'test']

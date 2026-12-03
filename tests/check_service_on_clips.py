@@ -16,6 +16,7 @@ cuts such clips from the held-out Vizina males and runs `SongClassifier.classify
 Checked on every answer: no segment and no element reaches outside the clip.
 """
 
+import os
 import sys
 
 import numpy as np
@@ -45,7 +46,14 @@ def main():
     model_path = arguments[0]
     detector = arguments[1] if len(arguments) > 1 and not arguments[1].isdigit() else None
     step = int(arguments[-1]) if arguments[-1].isdigit() else 1
-    classifier = SongClassifier(model_path, CLASSES, threads=4, detector_path=detector)
+    classifier = SongClassifier(
+        model_path,
+        CLASSES,
+        threads=4,
+        detector_path=detector,
+        voting=os.environ.get('SONG_VOTING', 'peak'),
+        require_elements=os.environ.get('REQUIRE_ELEMENTS', '0') not in ('0', '', 'false'),
+    )
     print('with the detector gate' if detector else 'without a detector')
 
     songs = read_table('data/vizina_eval.csv')

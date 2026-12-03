@@ -13,6 +13,7 @@ every time lies inside the recording, the window counts add up. With a detector 
 again with the gate on.
 """
 
+import os
 import sys
 import numpy as np
 import pandas as pd
@@ -80,7 +81,12 @@ def awkward_inputs(clf, y):
 
 
 def main():
-    clf = SongClassifier(sys.argv[1], CLASSES, threads=2)
+    # the options of `serving/app.py`, from the same environment variables
+    options = {
+        'voting': os.environ.get('SONG_VOTING', 'peak'),
+        'require_elements': os.environ.get('REQUIRE_ELEMENTS', '0') not in ('0', '', 'false'),
+    }
+    clf = SongClassifier(sys.argv[1], CLASSES, threads=2, **options)
     V = pd.read_csv(f'{WS}/data/vizina_eval.csv', dtype={'indiv': str})
     V = V[V.split == 'test']
     npy, g = max(V.groupby('npy'), key=lambda kv: len(kv[1]))
@@ -119,7 +125,9 @@ def main():
     print('serving ok')
     print(f'{awkward_inputs(clf, y)} awkward inputs answered soundly without a detector')
     if len(sys.argv) > 2:
-        gated = SongClassifier(sys.argv[1], CLASSES, threads=2, detector_path=sys.argv[2])
+        gated = SongClassifier(
+            sys.argv[1], CLASSES, threads=2, detector_path=sys.argv[2], **options
+        )
         print(f'{awkward_inputs(gated, y)} awkward inputs answered soundly with the detector gate')
 
 

@@ -17,6 +17,11 @@ services:
       - MIN_CONFIDENCE_PERCENT=60
       - MIN_REPRESENTANT_CONFIDENCE_PERCENT=65
       - MODEL_LABELS=BC,BE,BhBl,BlBh,None,Unfinished,XB
+      # how a window votes for a song (serving/scan.py): `peak`, or `curve` with STRNADI_VOTING=curve
+      # in `.env` (every frame of the attention votes; more songs found, fewer detections beside them)
+      - SONG_VOTING=${STRNADI_VOTING:-peak}
+      # STRNADI_REQUIRE_ELEMENTS=1 in `.env`: a song only where the tag track holds an element of it
+      - REQUIRE_ELEMENTS=${STRNADI_REQUIRE_ELEMENTS:-0}
       - THREADS=4
 
     ports:

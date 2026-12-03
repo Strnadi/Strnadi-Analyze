@@ -115,5 +115,90 @@ def main():
     print('gate: the mask of windows is as long as the scan for 0 to 6 windows')
 
 
+def check_one_song_one_segment():
+    """Two detections inside one tagged song are one song: the one at its end stays."""
+    from types import SimpleNamespace
+
+    from serving.pipeline import SongClassifier
+
+    names, frame = elements.TAGS, elements.FRAME_SECONDS
+
+    def track_of(spans, seconds):
+        track = np.full((int(seconds / frame), len(names)), 0.02 / (len(names) - 1))
+        track[:, 0] = 0.98
+        for name, start, end in spans:
+            rows = slice(int(round(start / frame)), int(round(end / frame)))
+            track[rows] = 0.02 / (len(names) - 1)
+            track[rows, names.index(name)] = 0.98
+        return track
+
+    def detection(ending, label):
+        probabilities = np.full(7, 0.01)
+        probabilities[['BC', 'BE', 'BhBl', 'BlBh', 'None', 'Unfinished', 'XB'].index(label)] = 0.94
+        return {
+            'interval': (max(0.0, ending - 3.0), ending + 0.4),
+            'interval_source': 'ending',
+            'ending': ending,
+            'probabilities': probabilities,
+            'label': label,
+        }
+
+    service = SimpleNamespace(
+        tags=names, frame_seconds=frame, min_element=0.0, require_elements=False
+    )
+    attach = lambda songs, track, seconds: SongClassifier.attach_elements(  # noqa: E731
+        service, songs, track, seconds
+    )
+    song = [('phrase', 2.0, 3.6), ('Bh', 3.7, 4.1), ('Bl', 4.2, 4.6)]
+
+    # windows that held only the song's start voted early, as "Unfinished"; windows that held
+    # all of it voted at its end: one song, the one at the end, with the elements
+    songs = [detection(2.8, 'Unfinished'), detection(4.4, 'BhBl')]
+    attach(songs, track_of(song, 10.0), 10.0)
+    assert [one['label'] for one in songs] == ['BhBl'], songs
+    assert (
+        songs[0]['sequence'] == ['phrase', 'Bh', 'Bl'] and songs[0]['interval_source'] == 'elements'
+    )
+    assert abs(songs[0]['interval'][0] - 2.0) < 0.05 and abs(songs[0]['interval'][1] - 4.6) < 0.05
+
+    # the same two in the other order of strength change nothing: the end decides
+    songs = [detection(4.4, 'BhBl'), detection(2.8, 'Unfinished')][::-1]
+    attach(songs, track_of(song, 10.0), 10.0)
+    assert [one['label'] for one in songs] == ['BhBl']
+
+    # a detection well outside the song is another song and stays, without elements
+    songs = [detection(4.4, 'BhBl'), detection(7.9, 'Unfinished')]
+    attach(songs, track_of(song, 12.0), 12.0)
+    assert [one['label'] for one in songs] == ['BhBl', 'Unfinished'] and songs[1]['elements'] == []
+
+    # two songs with a detection each keep their own elements
+    second = [(name, start + 5.0, end + 5.0) for name, start, end in song]
+    songs = [detection(4.4, 'BhBl'), detection(9.4, 'BhBl')]
+    attach(songs, track_of(song + second, 14.0), 14.0)
+    assert [one['sequence'] for one in songs] == [['phrase', 'Bh', 'Bl']] * 2
+    assert abs(songs[1]['interval'][0] - 7.0) < 0.05
+
+    # a "song" too long to be one (a distant phrase run into the next song): both detections stay
+    long_song = [('phrase', 1.0, 5.6), ('Bh', 5.7, 6.1)]
+    songs = [detection(2.6, 'Unfinished'), detection(6.0, 'XB')]
+    attach(songs, track_of(long_song, 10.0), 10.0)
+    assert [one['label'] for one in songs] == ['Unfinished', 'XB'], songs
+    assert songs[0]['elements'] == [] and songs[1]['sequence'][0] == 'phrase'
+
+    # no detection, no tagged song: nothing to do
+    songs = []
+    attach(songs, track_of([], 5.0), 5.0)
+    songs = [detection(2.0, 'Unfinished')]
+    attach(songs, track_of([], 5.0), 5.0)
+    assert len(songs) == 1 and songs[0]['elements'] == []
+    # with `require_elements` a detection the tag track shows nothing for is not a song
+    service.require_elements = True
+    songs = [detection(4.4, 'BhBl'), detection(7.9, 'Unfinished')]
+    attach(songs, track_of(song, 12.0), 12.0)
+    assert [one['label'] for one in songs] == ['BhBl'], songs
+    print('one song, one segment: of two detections inside a tagged song the one at its end stays')
+
+
 if __name__ == '__main__':
     main()
+    check_one_song_one_segment()

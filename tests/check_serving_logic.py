@@ -88,6 +88,15 @@ def check_answer(answer, n_samples, labels=CLASSES, tags=False):
         inside(*segment['interval'], 'segment')
         inside(segment['ending'], segment['ending'], 'ending')
         assert segment['intervalSource'] in ('elements', 'ending', 'segmenter'), segment
+        # the clip to cut: inside the recording, a window long (or all of a shorter recording),
+        # with the middle of the song in it
+        first, last = segment['window']
+        inside(first, last, 'window')
+        assert abs((last - first) - min(4.0, duration)) < 2e-3, ('window', segment['window'])
+        assert first - 1e-3 <= sum(segment['interval']) / 2 <= last + 1e-3, segment
+        measured = segment['intervalSource'] == 'elements'
+        for key in ('cutAtStart', 'cutAtEnd'):
+            assert isinstance(segment[key], bool) if measured else segment[key] is None, segment
         assert segment['label'] in [*DIALECTS, 'Unfinished', 'Unknown'], segment['label']
         predictions = segment['fullPredictions']
         assert list(predictions) == list(labels), predictions
@@ -108,6 +117,12 @@ def check_answer(answer, n_samples, labels=CLASSES, tags=False):
             assert (segment['labelFromElements'] is None) == (segment['elementsAgree'] is None)
         if 'embedding' in segment:
             assert np.all(np.isfinite(segment['embedding'])), 'embedding'
+        if 'tree' in segment:
+            tree, places = segment['tree'], answer['model']['treePlaces']
+            assert list(tree['similarity']) == places, tree
+            assert all(-1.001 <= value <= 1.001 for value in tree['similarity'].values()), tree
+            assert tree['similarity'][tree['place']] == max(tree['similarity'].values()), tree
+            assert tree['species'] == tree['place'].split('/')[0], tree
     if representant != -1:
         assert representant in named and segments[representant]['isRepresentant']
     ordered(answer.get('elements', []), lambda element: element['start'], 'elements')
@@ -128,6 +143,10 @@ class Named:
 
 class NoMetadata:
     custom_metadata_map = {}
+
+
+# the places of the tree the stand-in classifier reports: every class on its species' branch
+TREE_PLACES = [f'yellowhammer/{name}' for name in CLASSES if name != 'None'] + ['no song/None']
 
 
 class Song:
@@ -169,9 +188,9 @@ class Recording:
 
 
 class Classifier:
-    """Stand-in for the classifier graph (outputs probs, att, emb, elements)."""
+    """Stand-in for the classifier graph (outputs probs, att, emb, elements, atlas)."""
 
-    outputs = ['probs', 'emb', 'att', 'elements']
+    outputs = ['probs', 'emb', 'att', 'elements', 'atlas']
 
     def __init__(self, recording):
         self.recording = recording
@@ -184,7 +203,9 @@ class Classifier:
         return [Named(name) for name in self.outputs]
 
     def get_modelmeta(self):
-        return NoMetadata()
+        metadata = NoMetadata()
+        metadata.custom_metadata_map = {'atlas_places': ','.join(TREE_PLACES)}
+        return metadata
 
     def window(self, start):
         song, complete = self.recording.heard(start)
@@ -204,7 +225,18 @@ class Classifier:
         frame_tag[centres >= self.recording.n_samples / SR] = 0  # padding is background
         tags[frame_tag, np.arange(FRAMES)] = 0.94
         embedding = np.full(8, 0.0 if song is None else 1.0 + self.recording.songs.index(song))
-        return {'probs': probabilities, 'att': attention, 'emb': embedding, 'elements': tags}
+        # the place of the window's class at cosine 0.9, the others of its species at 0.4
+        own = TREE_PLACES.index(('no song/' if label == 'None' else 'yellowhammer/') + label)
+        species = TREE_PLACES[own].split('/')[0]
+        atlas = np.array([0.4 if place.split('/')[0] == species else 0.0 for place in TREE_PLACES])
+        atlas[own] = 0.9
+        return {
+            'probs': probabilities,
+            'att': attention,
+            'emb': embedding,
+            'elements': tags,
+            'atlas': atlas,
+        }
 
     def run(self, outputs, feed):
         (windows,) = feed.values()
@@ -243,7 +275,7 @@ class OneFile(Classifier):
     window exactly one scan step after the window the state came from. The state it hands out
     says which window it belongs to."""
 
-    outputs = ['p_song', 'classified', 'probs', 'emb', 'att', 'elements', 'power_state']
+    outputs = ['p_song', 'classified', 'probs', 'emb', 'att', 'elements', 'atlas', 'power_state']
     STATE = (1, 396, 303)
 
     def __init__(self, recording, fires=None):
@@ -261,7 +293,11 @@ class OneFile(Classifier):
 
     def get_modelmeta(self):
         metadata = NoMetadata()
-        metadata.custom_metadata_map = {'advance_samples': str(HOP), 'gate_threshold': '0.5'}
+        metadata.custom_metadata_map = {
+            'advance_samples': str(HOP),
+            'gate_threshold': '0.5',
+            'atlas_places': ','.join(TREE_PLACES),
+        }
         return metadata
 
     def run(self, outputs, feed):
@@ -296,6 +332,7 @@ class OneFile(Classifier):
                 'att': np.zeros(FRAMES),
                 'emb': np.zeros(8),
                 'elements': tags,
+                'atlas': np.zeros(len(TREE_PLACES)),
             }
         values = {name: value[None].astype(np.float32) for name, value in row.items()}
         values['p_song'] = np.array([1 - p_none], np.float32)
@@ -318,7 +355,10 @@ def service(recording, gate=False, fires=None):
     onnxruntime.InferenceSession = lambda path, *_, **__: sessions[path]
     try:
         classifier = SongClassifier(
-            'classifier', CLASSES, detector_path='detector' if gate is True else None
+            'classifier',
+            CLASSES,
+            detector_path='detector' if gate is True else None,
+            voting=VOTING[0],
         )
     finally:
         onnxruntime.InferenceSession = real
@@ -327,6 +367,7 @@ def service(recording, gate=False, fires=None):
 
 
 ONE_FILE_ANSWERS = [0]  # answers of the one-file graph compared with the two graphs' so far
+VOTING = ['peak']  # how the windows of the services built here vote (`serving/scan.py`)
 
 
 def classify(recording, gate=False, fires=None, tags=False):
@@ -485,6 +526,20 @@ def check_positions(rng):
                     song.label,
                     segment['label'],
                 )
+                # the song's place in the tree is its class's, on the Yellowhammer branch
+                assert segment['tree']['place'] == f'yellowhammer/{song.label}', segment['tree']
+                assert segment['tree']['species'] == 'yellowhammer'
+                if segment['intervalSource'] == 'elements':
+                    duration = n_samples / SR
+                    # cut by the recording or not; within a tenth of a second of its ends a
+                    # frame of 40 ms cannot tell
+                    if not -0.05 <= song.start <= 0.15:
+                        assert segment['cutAtStart'] == (song.start < 0), (segment, song.start)
+                    if not -0.15 <= song.end - duration <= 0.05:
+                        assert segment['cutAtEnd'] == (song.end > duration), (segment, song.end)
+                    if 0 <= song.start and song.end <= duration:  # the clip to cut holds it all
+                        assert segment['window'][0] <= song.start + 0.1, (segment, song.start)
+                        assert segment['window'][1] >= song.end - 0.05, (segment, song.end)
                 if song.start >= 0:
                     assert segment['labelFromElements'] == song.label, segment
                     assert abs(segment['interval'][0] - song.start) < 0.1, (segment, song.start)
@@ -506,28 +561,125 @@ def check_short_clips():
         (segment,) = answer['segments']
         assert segment['label'] == 'BhBl' and segment['intervalSource'] == 'elements', segment
         assert segment['interval'][1] <= seconds and abs(segment['interval'][1] - song.end) < 0.05
+        # the whole song is in the clip: not cut, and the clip to cut holds all of it
+        assert segment['cutAtStart'] is False and segment['cutAtEnd'] is False, segment
+        assert segment['window'][0] <= song.start + 0.05 and segment['window'][1] >= song.end
         empty = classify(Recording(n_samples), gate, tags=True)
         assert empty['segments'] == [] and empty['representantId'] == -1
     # a clip that ends in the middle of a song: reported, as unfinished, and ending with the clip
     cut = classify(Recording(4 * SR, [Song(2.5, 'BC')]))
     (segment,) = cut['segments']
     assert segment['label'] == 'Unfinished' and segment['interval'][1] <= 4.0, segment
+    # ... and marked as cut by the clip's end, which an unfinished song inside the clip is not
+    assert segment['cutAtEnd'] is True and segment['cutAtStart'] is False, segment
+    inside_clip = classify(Recording(6 * SR, [Song(1.0, 'Unfinished')]), tags=True)
+    (segment,) = inside_clip['segments']
+    assert segment['label'] == 'Unfinished' and segment['cutAtEnd'] is False, segment
+    # a clip that starts in the middle of a song: cut at its start
+    late = classify(Recording(4 * SR, [Song(-0.8, 'BC')]), tags=True)
+    (segment,) = late['segments']
+    assert segment['cutAtStart'] is True and segment['cutAtEnd'] is False, segment
     print(
         'short clips: 3.5 s, 4 s and 4.4 s with a song give one segment inside the clip, '
         'without a song none, gate on and off'
     )
 
 
+def check_curve_voting(rng):
+    """`detect_songs` with the whole attention curve: what must hold whatever the model."""
+    from serving.scan import CURVE_VOTE, WINDOW_SECONDS, centred_weight, detect_songs
+
+    hop, frames, none = 0.4, 100, CLASSES.index('None')
+    frame = WINDOW_SECONDS / frames
+
+    def scan(n_windows, jitter=0.0):
+        starts = np.arange(n_windows) * hop + jitter * rng.uniform(0, hop, n_windows).round(3)
+        probabilities = rng.dirichlet(np.ones(len(CLASSES)), n_windows)
+        return np.sort(starts), probabilities, rng.normal(size=(n_windows, 5))
+
+    # 1. an attention that is all in one frame is the single vote at the peak: the same songs,
+    #    to the last digit, also when the windows do not start on the grid of the vote curve
+    compared = 0
+    for jitter in (0.0, 1.0):
+        for _ in range(200):
+            starts, probabilities, extra = scan(int(rng.integers(2, 60)), jitter)
+            peak_frame = rng.integers(0, frames, len(starts))
+            one_hot = np.zeros((len(starts), frames))
+            one_hot[np.arange(len(starts)), peak_frame] = 1
+            need = 0.6 / hop  # the same for both: curve voting asks for less by default
+            by_peak = detect_songs(
+                starts, probabilities, peak_frame * frame, hop, none, need, extra=extra
+            )
+            by_curve = detect_songs(
+                starts, probabilities, None, hop, none, need, extra=extra, attention=one_hot
+            )
+            assert len(by_peak) == len(by_curve), (len(by_peak), len(by_curve))
+            for one, other in zip(by_peak, by_curve):
+                assert one[0] == other[0] and one[1] == other[1]
+                assert np.allclose(one[2], other[2], atol=1e-12)
+                assert np.allclose(one[3], other[3], atol=1e-12)
+            compared += len(by_peak)
+    assert compared > 500, compared
+
+    # 2. the vote follows where the attention's weight is, not its single highest frame: every
+    #    window that holds a song ending at 6.0 s puts 70 % of its attention around the ending,
+    #    in frames of 10 % each, and 30 % into one frame at its own left edge
+    starts = np.arange(30) * hop
+    ending = 6.0
+    holds = (starts <= ending - 1.2) & (starts + WINDOW_SECONDS >= ending + 0.8)
+    probabilities = np.zeros((len(starts), len(CLASSES)))
+    probabilities[:, none] = 1
+    probabilities[holds] = np.eye(len(CLASSES))[CLASSES.index('BC')]
+    attention = np.full((len(starts), frames), 1 / frames)
+    for window in np.flatnonzero(holds):
+        attention[window] = 0
+        at = int(round((ending - starts[window]) / frame))
+        attention[window, at - 3 : at + 4] = 0.1
+        attention[window, 7] = 0.3  # 0.28 s into the window, where a vote counts for 8 %
+    assert np.allclose(attention.sum(1), 1)
+    by_peak = detect_songs(starts, probabilities, attention.argmax(1) * frame, hop, none)
+    by_curve = detect_songs(starts, probabilities, None, hop, none, attention=attention)
+    assert by_peak == [], by_peak
+    assert len(by_curve) == 1 and abs(by_curve[0][0] - ending) <= hop, by_curve
+    assert CLASSES[by_curve[0][1]] == 'BC'
+
+    # by default a song needs three quarters of the peak rule's vote under curve voting
+    by_default = detect_songs(starts, probabilities, None, hop, none, attention=attention)
+    explicit = detect_songs(
+        starts, probabilities, None, hop, none, CURVE_VOTE * 0.6 / hop, attention=attention
+    )
+    assert [d[0] for d in by_default] == [d[0] for d in explicit]
+
+    # 3. a window never casts more than its one vote, however its attention is shaped
+    starts, probabilities, _ = scan(40)
+    attention = rng.dirichlet(np.full(frames, 0.2), len(starts))
+    p_song = 1 - probabilities[:, none]
+    inside = np.arange(frames) * frame
+    cast = ((p_song * (p_song > 0.5))[:, None] * attention * centred_weight(inside)).sum()
+    assert cast <= (p_song * (p_song > 0.5)).sum() + 1e-9
+    print(
+        f'curve voting: a one-frame attention gives the songs of the vote at the peak ({compared} '
+        'songs, windows on and off the grid); the vote follows the weight of the attention, not '
+        'its highest frame'
+    )
+
+
 def main():
     rng = np.random.default_rng(int(sys.argv[1]) if len(sys.argv) > 1 else 0)
-    check_short_clips()
-    check_lengths()
-    check_gate_patterns()
-    check_positions(rng)
-    print(
-        f'one file: {ONE_FILE_ANSWERS[0]} of those answers repeated with the detector and the '
-        'classifier in one graph that keeps its frames: identical every time'
-    )
+    check_curve_voting(rng)
+    for voting in ('peak', 'curve'):
+        # the whole service, with each way of voting
+        VOTING[0] = voting
+        before = ONE_FILE_ANSWERS[0]
+        print(f'--- windows vote by the {voting} of their attention')
+        check_short_clips()
+        check_lengths()
+        check_gate_patterns()
+        check_positions(rng)
+        print(
+            f'one file: {ONE_FILE_ANSWERS[0] - before} of those answers repeated with the '
+            'detector and the classifier in one graph that keeps its frames: identical every time'
+        )
 
 
 if __name__ == '__main__':

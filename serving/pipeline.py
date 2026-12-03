@@ -57,7 +57,7 @@ import numpy as np
 from processing.audio_repair import background_noise, fill_zero_runs
 from processing.segment import segment_songs
 from serving import elements as song_elements
-from serving.scan import detect_songs
+from serving.scan import centred_window, detect_songs
 from serving.spectrogram import windows_power
 
 SR, WIN = 32000, 128000
@@ -70,6 +70,10 @@ SONG_BEFORE_ENDING, SONG_AFTER_ENDING = 3.0, 0.4  # the reported interval around
 # annotated songs of the held-out recordings keep a segment that covers them (624 with the fixed
 # spans alone, 612 without this rule); the value was chosen on those recordings.
 MIN_MEASURED_SONG = 0.8
+CUT_SLACK = 0.06  # a song that starts or ends this close to an end of the recording is cut by it
+ONE_SONG_SECONDS = (
+    3.5  # a tagged "song" longer than this is two songs run together (99 % are under 3.25 s)
+)
 
 
 class SongClassifier:
@@ -83,8 +87,21 @@ class SongClassifier:
         min_element_confidence=0.0,
         detector_path=None,
         detector_threshold=0.5,
+        voting='peak',
+        require_elements=False,
     ):
         import onnxruntime as ort
+
+        assert voting in ('peak', 'curve'), voting
+        # how a window votes for a song's ending (`serving/scan.py`): once, where its attention
+        # peaks, or with every frame of its attention curve
+        self.voting = voting
+        # With a graph that tags elements: report a song only where the tag track holds at least
+        # one element of it. The class head and the tags are two outputs of one network; a
+        # detection without a single tagged element is one of them hearing a song the other does
+        # not. On the held-out recordings 25 of 787 segments of the 0.19 M network are of that
+        # kind and one of them is an annotated song (of 627).
+        self.require_elements = require_elements
 
         so = ort.SessionOptions()
         so.intra_op_num_threads = threads
@@ -104,6 +121,11 @@ class SongClassifier:
         self.tags = metadata['tags'].split(',') if metadata.get('tags') else song_elements.TAGS
         self.frame_seconds = float(metadata.get('frame_seconds', song_elements.FRAME_SECONDS))
         self.embedding_models = int(metadata.get('models', 1))
+        # a graph with a tree (`serving/export_compact.py --tree-readout`, or a tree trained in)
+        # returns `atlas`, the cosine of the window's embedding to every place of the tree; the
+        # metadata names the places, e.g. "yellowhammer/BC" or "no song/None"
+        places = metadata.get('atlas_places') if 'atlas' in self.outputs else None
+        self.tree_places = places.split(',') if places else None
         # optional gate: a much smaller detector scans, the classifier only sees what it flags
         self.detector = (
             ort.InferenceSession(detector_path, so, providers=['CPUExecutionProvider'])
@@ -261,6 +283,7 @@ class SongClassifier:
             for name, there in (
                 ('emb', self.has_embedding),
                 ('map', self.has_map),
+                ('atlas', self.tree_places is not None),
                 ('elements', self.has_elements),
             )
             if there
@@ -290,8 +313,9 @@ class SongClassifier:
         probabilities, attention = collected['probs'], collected['att']
         attention_peak = attention.argmax(1) * (WIN / SR / attention.shape[1])
 
-        # the windows' embeddings and map places are averaged per song like their class votes
-        extra_names = [name for name in ('emb', 'map') if name in collected]
+        # the windows' embeddings, map places and places in the tree are averaged per song like
+        # their class votes
+        extra_names = [name for name in ('emb', 'map', 'atlas') if name in collected]
         extra = (
             np.concatenate([collected[name] for name in extra_names], 1) if extra_names else None
         )
@@ -306,7 +330,13 @@ class SongClassifier:
                 detections[0] += (extra[0],)
         else:
             detections = detect_songs(
-                starts, probabilities, attention_peak, SCAN_HOP, none_index, extra=extra
+                starts,
+                probabilities,
+                attention_peak,
+                SCAN_HOP,
+                none_index,
+                extra=extra,
+                attention=attention if self.voting == 'curve' else None,
             )
         songs = []
         for detection in detections:
@@ -329,9 +359,8 @@ class SongClassifier:
                 position = 0
                 for name in extra_names:
                     width = collected[name].shape[1]
-                    song['embedding' if name == 'emb' else 'map'] = detection[3][
-                        position : position + width
-                    ]
+                    key = {'emb': 'embedding', 'map': 'map', 'atlas': 'tree'}[name]
+                    song[key] = detection[3][position : position + width]
                     position += width
             songs.append(song)
 
@@ -456,36 +485,78 @@ class SongClassifier:
         return song_elements.stitch(window_tags, starts, n_frames, self.frame_seconds)
 
     def attach_elements(self, songs, track, duration=None):
-        """Give every detected song the elements that belong to it.
+        """Give every detected song the elements that belong to it, and one segment to a song.
 
         The tag track is decoded into songs of its own (phrase, then terminal elements). A
-        detection takes the one its ending falls into (with 0.5 s of slack; the attention peaks
-        at the last element), else the nearest one within a second. Its interval is then the
-        measured one: start of the first element to the end of the last, unless that is shorter
-        than `MIN_MEASURED_SONG` (the fixed span around the ending is kept then).
+        detection belongs to the one its ending falls into (with 0.5 s of slack; the attention
+        peaks at the last element), else to the nearest one within a second. Its interval is
+        then the measured one: start of the first element to the end of the last, unless that
+        is shorter than `MIN_MEASURED_SONG` (the fixed span around the ending is kept then).
+
+        Two detections may fall into one tagged song: windows that hold only its first second
+        or two see a song without an ending and vote, as "Unfinished", for a moment early in
+        it, beside the windows that hold all of it. They are the same song. The detection
+        nearest to the song's end, where the attention of a window that holds the whole song
+        peaks, is the song; the others are removed from `songs`. Before this, the earlier
+        one took the elements: on the held-out recordings 25 of 625 annotated songs had two
+        segments, and for 10 the one with the elements said "Unfinished" over elements that
+        spell BhBl while the other said BhBl. A tagged "song" longer than `ONE_SONG_SECONDS`
+        is two songs the tags ran together (a distant male's phrase into the next song); its
+        detections are all kept, the one nearest its end with the elements.
         """
         tagged = song_elements.group_songs(
             song_elements.track_elements(
                 track, self.tags, self.frame_seconds, self.min_element, duration=duration
             )
         )
-        taken = set()
+
+        def distance(song, candidate):
+            if candidate['start'] - 0.5 <= song['ending'] <= candidate['end'] + 0.5:
+                return 0.0
+            return min(
+                abs(song['ending'] - candidate['start']), abs(song['ending'] - candidate['end'])
+            )
+
+        # every detection's tagged song: the nearest one within a second, or none
+        nearest = []
         for song in songs:
-            ending = song['ending']
+            best = min(
+                range(len(tagged)), key=lambda index: distance(song, tagged[index]), default=None
+            )
+            nearest.append(
+                best if best is not None and distance(song, tagged[best]) <= 1.0 else None
+            )
 
-            def distance(index):
-                candidate = tagged[index]
-                if candidate['start'] - 0.5 <= ending <= candidate['end'] + 0.5:
-                    return 0.0
-                return min(abs(ending - candidate['start']), abs(ending - candidate['end']))
+        same_song = set()  # detections that are another view of a song already reported
+        owner = {}  # tagged song -> the detection that carries its elements
+        for index in set(nearest) - {None}:
+            match = tagged[index]
+            mine = [position for position, best in enumerate(nearest) if best == index]
+            from_end = lambda position: abs(songs[position]['ending'] - match['end'])  # noqa: E731
+            owner[index] = min(mine, key=from_end)
+            if match['end'] - match['start'] <= ONE_SONG_SECONDS:
+                inside = [position for position in mine if distance(songs[position], match) == 0]
+                same_song.update(position for position in inside if position != owner[index])
 
-            free = [index for index in range(len(tagged)) if index not in taken]
-            best = min(free, key=distance) if free else None
-            if best is None or distance(best) > 1.0:
+        # a detection that lost its tagged song to another and is not that song takes the nearest
+        # tagged song nobody has, as before
+        for position, song in enumerate(songs):
+            if nearest[position] is None or owner[nearest[position]] == position:
+                continue
+            nearest[position] = None
+            free = [index for index in range(len(tagged)) if index not in owner]
+            if position in same_song or not free:
+                continue
+            best = min(free, key=lambda index: distance(song, tagged[index]))
+            if distance(song, tagged[best]) <= 1.0:
+                nearest[position], owner[best] = best, position
+
+        for position, song in enumerate(songs):
+            index = nearest[position]
+            if index is None:
                 song.update(elements=[], sequence=[], label_from_elements=None)
                 continue
-            taken.add(best)
-            match = tagged[best]
+            match = tagged[index]
             song.update(
                 elements=match['elements'],
                 sequence=match['sequence'],
@@ -493,6 +564,11 @@ class SongClassifier:
             )
             if match['end'] - match['start'] >= MIN_MEASURED_SONG:
                 song.update(interval=(match['start'], match['end']), interval_source='elements')
+        songs[:] = [
+            song
+            for position, song in enumerate(songs)
+            if position not in same_song and (song['elements'] or not self.require_elements)
+        ]
 
     def segment_and_classify(self, y):
         """Songs from the energy segmenter, each classified from three aligned windows."""
@@ -515,11 +591,16 @@ class SongClassifier:
 
             {"representantId": int,              # index into segments, -1 if none
              "duration": seconds,
-             "model": {"labels", "outputs", "tags", "frameSeconds", "embeddingSize"},
+             "model": {"labels", "outputs", "tags", "frameSeconds", "embeddingSize", "treePlaces"},
              "scan": {"windows": int, "classified": int},   # fewer classified with a detector gate
              "segments": [{
                  "interval": [start_s, end_s],   # measured from the elements when they were found
                  "intervalSource": "elements" | "ending" | "segmenter",
+                 "window": [start_s, end_s],     # the 4 s with the song in their middle: the clip
+                                                 # to cut (the whole recording when it is shorter)
+                 "cutAtStart": bool | null,      # the song runs into the start / the end of the
+                 "cutAtEnd": bool | null,        # recording: a part of it is not in the audio
+                                                 # (null when the song could not be measured)
                  "ending": seconds,              # where the windows' attention agreed the song ends
                  "label": str,                   # class, or "Unknown" for a dialect below the threshold
                  "confidence": float,
@@ -530,7 +611,10 @@ class SongClassifier:
                  "labelFromElements": str | null,  # the class the elements spell; "other" if unknown
                  "elementsAgree": bool | null,     # the two readings name the same class
                  "embedding": [float],             # unless embeddings=False
-                 "mapPosition": [x, y]}],          # graphs with the fixed map
+                 "mapPosition": [x, y],            # graphs with the fixed map
+                 "tree": {"place": "yellowhammer/BC",   # graphs with a tree: the nearest place,
+                          "species": "yellowhammer",    # the branch it is on, and the cosine
+                          "similarity": {place: cosine}}}],   # of the song to every place
              "elements": [...],                    # every element of the recording, in time order
              "tags": {"frameSeconds", "names", "probabilities"}}   # only with tags=True
         """
@@ -559,6 +643,17 @@ class SongClassifier:
             }
             if 'ending' in song:
                 segment['ending'] = song['ending']
+            if duration is not None:
+                start, end = segment['interval']
+                first, last = centred_window(start, end, duration)
+                # (rounded first: rounding a time just under the duration could lift it over)
+                segment['window'] = [round(float(first), 3), min(round(float(last), 3), duration)]
+                # A song whose first element is running when the recording starts, or whose last
+                # one when it ends, is cut by the recording. Its label says what is audible: an
+                # "Unfinished" with `cutAtEnd` may have its ending outside the audio.
+                measured = segment['intervalSource'] == 'elements'
+                segment['cutAtStart'] = start <= CUT_SLACK if measured else None
+                segment['cutAtEnd'] = end >= duration - CUT_SLACK if measured else None
             if 'elements' in song:
                 from_elements = song['label_from_elements']
                 segment.update(
@@ -572,6 +667,16 @@ class SongClassifier:
                 model['embeddingSize'] = len(song['embedding'])
             if 'map' in song:
                 segment['mapPosition'] = [round(float(value), 4) for value in song['map']]
+            if 'tree' in song:
+                # the places are paths, species first; the nearest one is where the song sits
+                place = self.tree_places[int(np.argmax(song['tree']))]
+                cosines = [round(float(value), 4) for value in song['tree']]
+                segment['tree'] = {
+                    'place': place,
+                    'species': place.split('/')[0],
+                    'similarity': dict(zip(self.tree_places, cosines)),
+                }
+                model['treePlaces'] = self.tree_places
             segments.append(segment)
 
         dialect = [i for i, s in enumerate(segments) if s['label'] in self.dialects]
