@@ -336,6 +336,8 @@ def build(classifier_onnx, detector_onnx=None, advance_seconds=0.0, threshold=0.
         manifest.update(tags=meta['tags'].split(','), frame_seconds=float(meta['frame_seconds']))
     if 'atlas_places' in meta:
         manifest['atlas_places'] = meta['atlas_places'].split(',')
+    if 'temperature' in meta:  # the class probabilities are softmax(logits / temperature)
+        manifest['temperature'] = float(meta['temperature'])
     if advance:
         computed = front.n_left + front.n_right + advance // hop
         manifest.update(advance_samples=advance, frames_computed_per_window=computed)
@@ -355,16 +357,19 @@ def to_tflite(module, signatures, names):
         return converter.convert()
 
 
-def network_only_graph(path, folder, tree_readout=None):
+def network_only_graph(path, folder, tree_readout=None, temperature=1.0):
     """`path` if it is an ONNX graph; for a checkpoint, the network-only graph of it, written to
     `folder` by `serving/export_onnx.py` in a subprocess (which needs PyTorch)."""
     if path.endswith('.onnx'):
         assert not tree_readout, 'give the read-out to serving/export_onnx.py: --tree-readout=...'
+        assert temperature == 1.0, 'give it to serving/export_onnx.py: --temperature=...'
         return path
     out = os.path.join(folder, f'{len(os.listdir(folder))}.onnx')
     command = [sys.executable, '-m', 'serving.export_onnx', path, out, '--network-only']
     if tree_readout:
         command.append(f'--tree-readout={tree_readout}')
+    if temperature != 1.0:
+        command.append(f'--temperature={temperature}')
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if result.returncode != 0:
         print(result.stdout[-3000:])
@@ -401,10 +406,18 @@ def main():
     parser.add_argument('--tree-readout', help='tools/fit_tree_readout.py (with a checkpoint)')
     parser.add_argument('--advance-seconds', type=float, default=0.0)
     parser.add_argument('--threshold', type=float, default=0.5)
+    parser.add_argument(
+        '--temperature',
+        type=float,
+        default=1.0,
+        help='class probabilities = softmax(logits / T), tools/fit_temperature.py (with a checkpoint)',
+    )
     arguments = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as folder:
-        classifier = network_only_graph(arguments.classifier, folder, arguments.tree_readout)
+        classifier = network_only_graph(
+            arguments.classifier, folder, arguments.tree_readout, arguments.temperature
+        )
         detector = arguments.detector and network_only_graph(arguments.detector, folder)
         module, signatures, manifest = build(
             classifier, detector, arguments.advance_seconds, arguments.threshold

@@ -81,6 +81,8 @@ def check_bundle(classifier_path, path, waves, labels=None, detector_path=None,
     say = (lambda *a: None) if quiet else print
     manifest = json.load(open(os.path.splitext(path)[0] + '.json'))
     classifier = load_model(classifier_path)
+    # a build with honest probabilities says so in its manifest: the reference gets the same
+    classifier.temperature = manifest.get('temperature', 1.0)
     if readout_path:
         classifier.tree_readout = load_model(readout_path)
     reference_model = Deploy([classifier]).eval()

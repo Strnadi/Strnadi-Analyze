@@ -4,6 +4,7 @@ of it): waveform in, answers out, one file.
     python -m serving.export_compact <classifier model.pt | run dir | several, comma-separated> <out.onnx>
         [--detector <model.pt | run dir>] [--threshold 0.5] [--tree-readout tree_readout.pt]
         [--round-bits 4] [--detector-round-bits 8] [--stft split|conv|native] [--fixed-map] [--check-windows windows.npy]
+        [--temperature 0.7]
         [--advance-seconds 0.4 [--check-recording recording.npy]]
 
 Four things make the ordinary waveform graph of `serving/export_onnx.py` larger and slower than it
@@ -122,6 +123,8 @@ def network_graph(models, fixed_map=False, one_window=False):
         metadata.update(tags=','.join(FRAME_TAGS), frame_seconds=repr(WIN_S / 100))
     if deploy.tree is not None:
         metadata.update(atlas_places=','.join(deploy.tree.place_names))
+    if deploy.temperature != 1.0:
+        metadata.update(temperature=repr(deploy.temperature))
     for key, value in metadata.items():
         entry = model.metadata_props.add()
         entry.key, entry.value = key, value
@@ -1037,6 +1040,10 @@ def main():
     )
     parser.add_argument('--threshold', type=float, default=0.5)
     parser.add_argument(
+        '--temperature', type=float, default=1.0,
+        help='class probabilities = softmax(logits / T): tools/fit_temperature.py (about 0.7); 1 leaves the graph as it was',
+    )  # fmt: skip
+    parser.add_argument(
         '--round-bits', type=int, default=0, help='round the weights to this many bits first'
     )
     parser.add_argument(
@@ -1065,6 +1072,8 @@ def main():
     if arguments.tree_readout:
         assert len(classifiers) == 1, 'a tree read-out belongs to one model'
         classifiers[0].tree_readout = load_model(arguments.tree_readout)  # rounded with the rest
+    for model in classifiers:
+        model.temperature = arguments.temperature
     detectors = (
         [bake_weights(load_model(path)) for path in several(arguments.detector)]
         if arguments.detector

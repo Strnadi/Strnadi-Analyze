@@ -129,6 +129,35 @@ def check_gate():
     print("gate opened by the input `open`: the classifier runs and p_song is still the detector's")
 
 
+def check_temperature():
+    """`--temperature`: the class probabilities are softmax(logits / T) of the same network."""
+    wave = (torch.randn(3, WINDOW_SAMPLES) * 0.1).clamp(-1, 1)
+    model = small_classifier()
+    plain, deploy = network_graph([model])
+    model.temperature = 1.0
+    assert network_graph([model])[0].SerializeToString() == plain.SerializeToString()
+    model.temperature = 0.7
+    graph, deploy = network_graph([model])
+    metadata = {entry.key: entry.value for entry in graph.metadata_props}
+    assert float(metadata['temperature']) == 0.7
+    assert 'temperature' not in {entry.key for entry in plain.metadata_props}
+    faster_nodes(graph)
+    integer_weights(graph)
+    names = deploy.output_names
+    with torch.no_grad():
+        normalised = wave / wave.abs().amax(dim=1, keepdim=True).clamp_min(1e-6) * 0.5
+        logits = model(normalised)['logits']
+        want = torch.softmax(logits / 0.7, 1).numpy()
+        as_trained = torch.softmax(logits, 1).numpy()
+    for window in range(len(wave)):
+        feed = {'waveform': wave[window : window + 1].numpy()}
+        got = dict(zip(names, session(join(copy_of(graph), deploy)).run(None, feed)))['probs'][0]
+        assert float(np.abs(got - want[window]).max()) < 1e-4
+        assert got.argmax() == as_trained[window].argmax()  # the same answer, surer of it
+        assert got.max() >= as_trained[window].max() - 1e-6
+    print('temperature 0.7: probabilities are softmax(logits / 0.7), the same class; 1.0 leaves the graph as it was')  # fmt: skip
+
+
 def copy_of(model):
     return onnx.load_from_string(model.SerializeToString())
 
@@ -169,5 +198,6 @@ if __name__ == '__main__':
     check_fronts()
     check_weights()
     check_gate()
+    check_temperature()
     check_stream()
     print('all checks passed')

@@ -11,6 +11,12 @@ Two more outputs are appended when they apply; graphs without them are unchanged
 - `atlas` (B, places): the cosine of the embedding to every place of the tree (metadata
   `atlas_places`), for a model with a tree trained in (`model/strnadnet_atlas.py`) or with
   `--tree-readout=<tree_readout.pt>`, a read-out fitted on it (`tools/fit_tree_readout.py`).
+With `--temperature=T` the class probabilities are softmax(logits / T) instead of
+softmax(logits): the networks are trained with label smoothing and dropout and are less sure than
+they are right (93 % mean confidence at 97 % accuracy); one number fitted on held-out clips
+(`tools/fit_temperature.py`, about 0.7 for every size and seed) makes the probability honest
+without changing which class is the most likely. Metadata `temperature`. Without the option the
+graph is unchanged.
 The graph's metadata names what the service cannot know otherwise: `labels`, `outputs`, `models`
 (how many were averaged; the embedding of more than one is not a usable embedding), and for
 `elements` the `tags` in their order and `frame_seconds`.
@@ -47,6 +53,7 @@ waveform. (Feeding a detector every second frame of the classifier's STFT instea
 frames by 5 ms; that moved its answer by up to 0.13 and was dropped.)
 
 Usage: python -m serving.export_onnx <model.pt | run_dir> <out.onnx> [--fixed-map] [--network-only]
+       [--split-stft[=frames]] [--tree-readout=<file>] [--round-bits=N] [--temperature=T]
 """
 
 import os
@@ -95,6 +102,11 @@ class Deploy(nn.Module):
         if len(models) == 1:
             own = models[0] if hasattr(models[0], 'atlas') else None
             self.tree = getattr(models[0], 'tree_readout', own)
+        # the temperature of the class probabilities: an attribute put on the models
+        # (`--temperature`), 1 when there is none
+        temperatures = {float(getattr(m, 'temperature', 1.0)) for m in models}
+        assert len(temperatures) == 1, 'the models have different temperatures'
+        self.temperature = temperatures.pop()
         self.fixed_map = fixed_map
         if fixed_map:
             emb_dim = {m.emb[0].out_features for m in models}
@@ -130,7 +142,10 @@ class Deploy(nn.Module):
         probs, emb, att, elements, place = 0, 0, 0, 0, 0
         for m in self.models:
             out = m(self.spectrogram(m, wave) if self.network_only else wave)
-            probs = probs + torch.softmax(out['logits'], 1)
+            logits = out['logits']
+            if self.temperature != 1.0:  # honest probabilities (`tools/fit_temperature.py`)
+                logits = logits / self.temperature
+            probs = probs + torch.softmax(logits, 1)
             emb = emb + out['emb']
             att = att + out['att']  # temporal attention: where in the window the model looks
             if self.has_elements:
@@ -168,6 +183,10 @@ def main():
         if option.startswith('--tree-readout='):
             assert len(models) == 1, 'a tree read-out belongs to one model'
             models[0].tree_readout = load_model(option.split('=', 1)[1])
+    for option in sys.argv:
+        if option.startswith('--temperature='):
+            for model in models:
+                model.temperature = float(option.split('=', 1)[1])
     for option in sys.argv:
         if option.startswith('--round-bits='):  # the weights `serving/export_compact.py` stores
             from evaluation.compression import round_weights
@@ -234,6 +253,8 @@ def main():
         )
     if dep.tree is not None:
         metadata.update(atlas_places=','.join(dep.tree.place_names))
+    if dep.temperature != 1.0:
+        metadata.update(temperature=repr(dep.temperature))
     if dep.has_elements:
         frames = ref[dep.output_names.index('elements')].shape[-1]
         metadata.update(tags=','.join(FRAME_TAGS), frame_seconds=repr(WIN_S / frames))

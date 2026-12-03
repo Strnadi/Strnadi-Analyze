@@ -7,9 +7,9 @@ torch 2.15, tensorflow 2.22, onnx2tf 2.6 at the time of writing). Small untraine
 through the whole path, checkpoint -> network-only ONNX -> TFLite, and every entry point of the
 result is compared with the PyTorch models (`tests/check_tflite.py::check_bundle`):
 
-1. a classifier with element tags and a tree read-out behind a detector on its frames, with the
-   reuse of frames between windows: `classify`, `spectrogram`, `spectrogram_next`, `detect`,
-   `classify_spectrogram` in one file;
+1. a classifier with element tags, a tree read-out and a temperature on its class probabilities
+   behind a detector on its frames, with the reuse of frames between windows: `classify`,
+   `spectrogram`, `spectrogram_next`, `detect`, `classify_spectrogram` in one file;
 2. a classifier with one time step of 40 ms, whose frame (2,048 samples) is longer than its DFT:
    the folded frame of `layers/stft_power.py`, written again with tf.signal.
 
@@ -20,6 +20,7 @@ The audio is noise with tones switched on and off, so that the windows differ an
 windows of the "recording" share most of their frames.
 """
 
+import json
 import os
 import tempfile
 
@@ -71,10 +72,12 @@ def saved(model, folder, name):
     return path
 
 
-def export(folder, name, classifier, readout=None, detector=None, advance=0.4):
+def export(folder, name, classifier, readout=None, detector=None, advance=0.4, temperature=1.0):
     """Checkpoints -> the TFLite build in `folder`; returns the path of the .tflite file."""
     with tempfile.TemporaryDirectory() as graphs:
-        classifier_graph = export_tflite.network_only_graph(classifier, graphs, readout)
+        classifier_graph = export_tflite.network_only_graph(
+            classifier, graphs, readout, temperature
+        )
         detector_graph = detector and export_tflite.network_only_graph(detector, graphs)
         module, signatures, manifest = export_tflite.build(
             classifier_graph, detector_graph, advance
@@ -94,7 +97,9 @@ def main():
         detector = saved(settled(BandTCN(hop=320, frame_pool=2, width=8)), folder, 'detector.pt')
 
         print('== 1. classifier with tags and a tree behind a detector, frames reused')
-        path = export(folder, 'bundle.tflite', classifier, readout, detector)
+        path = export(folder, 'bundle.tflite', classifier, readout, detector, temperature=0.7)
+        with open(os.path.splitext(path)[0] + '.json') as file:
+            assert json.load(file)['temperature'] == 0.7
         assert check_bundle(classifier, path, waves, None, detector, readout, recording)
 
         print('== 2. one time step of 40 ms: a frame longer than the DFT')
