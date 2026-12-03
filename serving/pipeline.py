@@ -70,7 +70,13 @@ SONG_BEFORE_ENDING, SONG_AFTER_ENDING = 3.0, 0.4  # the reported interval around
 # annotated songs of the held-out recordings keep a segment that covers them (624 with the fixed
 # spans alone, 612 without this rule); the value was chosen on those recordings.
 MIN_MEASURED_SONG = 0.8
-CUT_SLACK = 0.06  # a song that starts or ends this close to an end of the recording is cut by it
+# A song whose first element starts, or whose last one ends, this close to an end of the recording
+# is taken to be cut by it. On 4 s clips of the held-out songs (the 0.19 M network behind its
+# detector): no clip that holds its song whole is marked at its end and 2 % at its start; of the
+# clips that end in the middle of the song 95 % are marked, of those that end 0.2 s or 0.5 s before
+# it does 90 and 83 %, of those that start in its middle or 0.5 s into it 82 and 97 %. With 0.06 s,
+# one frame and a half, it was 85, 80, 40, 38 and 59 %: the tags fade towards the edge of a window.
+CUT_SLACK = 0.15
 ONE_SONG_SECONDS = (
     3.5  # a tagged "song" longer than this is two songs run together (99 % are under 3.25 s)
 )
@@ -597,7 +603,8 @@ class SongClassifier:
                  "interval": [start_s, end_s],   # measured from the elements when they were found
                  "intervalSource": "elements" | "ending" | "segmenter",
                  "window": [start_s, end_s],     # the 4 s with the song in their middle: the clip
-                                                 # to cut (the whole recording when it is shorter)
+                                                 # to cut (the whole recording when it is shorter;
+                                                 # the last 3.5 s of a "song" longer than that)
                  "cutAtStart": bool | null,      # the song runs into the start / the end of the
                  "cutAtEnd": bool | null,        # recording: a part of it is not in the audio
                                                  # (null when the song could not be measured)
@@ -645,7 +652,11 @@ class SongClassifier:
                 segment['ending'] = song['ending']
             if duration is not None:
                 start, end = segment['interval']
-                first, last = centred_window(start, end, duration)
+                # A measured "song" longer than a song can be has another sound run into its
+                # start (a distant male's phrase, another bird's trill): the window then goes on
+                # its last seconds, where the ending is. Centred on all of it, the window cut the
+                # ending of 7 to 9 of 620 annotated songs; so placed, of 0 to 2.
+                first, last = centred_window(max(start, end - ONE_SONG_SECONDS), end, duration)
                 # (rounded first: rounding a time just under the duration could lift it over)
                 segment['window'] = [round(float(first), 3), min(round(float(last), 3), duration)]
                 # A song whose first element is running when the recording starts, or whose last

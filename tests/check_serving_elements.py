@@ -196,6 +196,19 @@ def check_one_song_one_segment():
     songs = [detection(4.4, 'BhBl'), detection(7.9, 'Unfinished')]
     attach(songs, track_of(song, 12.0), 12.0)
     assert [one['label'] for one in songs] == ['BhBl'], songs
+    # the window to cut holds the ending of a "song" measured longer than a song can be
+    from serving.pipeline import ONE_SONG_SECONDS
+    from serving.scan import centred_window
+
+    first, last = centred_window(max(1.0, 6.1 - ONE_SONG_SECONDS), 6.1, 30.0)
+    assert first <= 6.1 - ONE_SONG_SECONDS and last >= 6.1 + 0.2, (first, last)
+    assert np.allclose(
+        centred_window(2.0, 4.6, 30.0), (1.3, 5.3)
+    )  # an ordinary song: in the middle
+    assert np.allclose(
+        centred_window(0.2, 2.0, 3.5), (0.0, 3.5)
+    )  # a recording shorter than the window
+    assert np.allclose(centred_window(27.5, 29.8, 30.0), (26.0, 30.0))  # at the end: moved inside
     print('one song, one segment: of two detections inside a tagged song the one at its end stays')
 
 

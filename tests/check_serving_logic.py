@@ -89,11 +89,12 @@ def check_answer(answer, n_samples, labels=CLASSES, tags=False):
         inside(segment['ending'], segment['ending'], 'ending')
         assert segment['intervalSource'] in ('elements', 'ending', 'segmenter'), segment
         # the clip to cut: inside the recording, a window long (or all of a shorter recording),
-        # with the middle of the song in it
+        # with the middle of the song in it (of its last 3.5 s, should it be measured longer)
         first, last = segment['window']
         inside(first, last, 'window')
         assert abs((last - first) - min(4.0, duration)) < 2e-3, ('window', segment['window'])
-        assert first - 1e-3 <= sum(segment['interval']) / 2 <= last + 1e-3, segment
+        start, end = segment['interval']
+        assert first - 1e-3 <= end - min(end - start, 3.5) / 2 <= last + 1e-3, segment
         measured = segment['intervalSource'] == 'elements'
         for key in ('cutAtStart', 'cutAtEnd'):
             assert isinstance(segment[key], bool) if measured else segment[key] is None, segment
@@ -531,11 +532,11 @@ def check_positions(rng):
                 assert segment['tree']['species'] == 'yellowhammer'
                 if segment['intervalSource'] == 'elements':
                     duration = n_samples / SR
-                    # cut by the recording or not; within a tenth of a second of its ends a
-                    # frame of 40 ms cannot tell
-                    if not -0.05 <= song.start <= 0.15:
+                    # cut by the recording or not; a song within a quarter of a second of an end
+                    # of the recording may be marked either way (`serving.pipeline.CUT_SLACK`)
+                    if not -0.05 <= song.start <= 0.25:
                         assert segment['cutAtStart'] == (song.start < 0), (segment, song.start)
-                    if not -0.15 <= song.end - duration <= 0.05:
+                    if not -0.25 <= song.end - duration <= 0.05:
                         assert segment['cutAtEnd'] == (song.end > duration), (segment, song.end)
                     if 0 <= song.start and song.end <= duration:  # the clip to cut holds it all
                         assert segment['window'][0] <= song.start + 0.1, (segment, song.start)
