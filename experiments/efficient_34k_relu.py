@@ -13,7 +13,9 @@
 #
 # **Differs from `efficient_34k` in:** `activation='relu'`.
 #
-# **Status:** written 2026-12-03, not trained.
+# **Status:** trained 2026-12-03 (one seed, CPU): 96.47 %, -0.70 [-1.15, -0.25] against the same
+# seed of `efficient_34k` and -0.57 [-0.96, -0.18] against its three seeds (97.03 +- 0.15 %). A
+# drop: ReLU everywhere is not taken. `efficient_34k_relu_early` is still to run.
 #
 # Run from the repository root with `python -m experiments.efficient_34k_relu`.
 # Training writes to `$STRNADI_WS/runs/efficient_34k_relu/` (TensorBoard: `tb/` in every fold directory).
